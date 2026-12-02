@@ -27,6 +27,19 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Run unit & regression tests
+        run: |
+          mkdir -p apk/build/testclasses
+          javac -encoding UTF-8 -source 8 -target 8 -d apk/build/testclasses \
+            apk/src/com/local/avbflash/Avb.java \
+            apk/src/com/local/avbflash/AvbKey.java \
+            apk/src/com/local/avbflash/DeviceOps.java \
+            apk/src/com/local/avbflash/Shell.java \
+            apk/src/com/local/avbflash/WorkflowState.java \
+            apk/src/com/local/avbflash/FlashEngine.java \
+            apk/test/FlashEngineTest.java
+          java -cp apk/build/testclasses com.local.avbflash.FlashEngineTest
+
       - name: Set up Android SDK
         run: |
           SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"

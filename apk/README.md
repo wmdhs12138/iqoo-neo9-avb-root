@@ -23,15 +23,15 @@
 
 ### 状态是怎么判定的
 
-不是只记「点过一次」，而是**校验产物仍然有效**，状态存在 `/sdcard/AVBRoot/state/`：
+不是只记「点过一次」，而是**实时核对设备/构建版本/槽位与私有目录内的校验清单**；所有流程状态、签名清单、私有刷写副本与刷写进度日志都保存在**应用私有目录**（不信任 `/sdcard/AVBRoot/` 中的状态文件）：
 
 | 步骤 | 完成条件 |
 |---|---|
-| ① | `work/init_boot_raw.img` 存在，且 MD5 与当初记录一致 |
-| ② | `work/init_boot_patched.img` 存在，且 MD5 与校验通过时一致 |
-| ③ | `signed/` 里 8 个镜像齐全 |
-| ④ | 备份目录仍存在（路径记录在 `s4_ok`） |
-| ⑤ | 刷入并回读校验全部通过 |
+| ① | 实时机型（`PD2338`）、构建版本、槽位（`_a`/`_b`）与 ① 记录一致，且 `work/init_boot_raw.img` SHA-256 一致 |
+| ② | 私有副本 `init_boot_patched.img` 存在，且 SHA-256 与校验通过时一致 |
+| ③ | 私有 `signed_manifest.txt` 完整、槽位/设备与当前一致，且私有暂存的 8 个镜像齐全 |
+| ④ | 签名备份目录存在，且私钥推导公钥与私有清单及 8 个镜像内嵌公钥一致 |
+| ⑤ | 刷写进度日志确认 8 个分区全部写入并回读 SHA-256 与私有清单一致（中断或失败时强制禁用 ⑥ 重启） |
 
 **重跑任何一步，会把后面所有步骤重新变灰**。例如重新执行 ①，②③④⑤ 立刻回到不可点状态——避免用旧的补丁或旧的签名产物往下走。
 
@@ -53,10 +53,11 @@
 ├── work/
 │   ├── init_boot_raw.img      去掉 AVB footer 的 init_boot，交给 KernelSU 修补
 │   └── init_boot_patched.img  修补产物放这里（指定位置）
-├── signed/                    用你的 key 重签后的 8 个镜像 + manifest.txt
-├── signed_backup_<时间>/      ④ 生成的整包备份（keys + signed + 修补镜像 + README）
-└── state/                     s1_ok … s5_ok，按钮解锁用
+├── signed/                    用你的 key 重签后的 8 个镜像 + manifest.txt（仅作展示/导出；⑤ 实际使用私有已校验副本）
+└── signed_backup_<时间>/      ④ 生成的整包备份（keys + signed + 修补镜像 + manifest + README）
 ```
+
+> 流程状态（`s1_ok`…`s5_ok`）、私有签名清单（`signed_manifest.txt`）、私有刷写副本（`staged_signed/`）与刷写进度日志（`flash_journal.txt`）均保存在应用私有目录，不受共享存储篡改影响。
 
 ---
 
@@ -277,7 +278,7 @@ keys + signed 打成一份备份，便于整体复制。
               [ 还需 7 秒… ]  [ 取消 ]
 ```
 
-确认后逐个 `setrw → dd → sync → setro`，每写完一个**回读整个分区算 MD5**，与文件比对；不一致立即中止。
+确认后按**先 7 个槽位分区、最后共用 `devinfo`** 的顺序逐个 `setrw → dd → sync → setro`（直接从应用私有目录中已通过 SHA-256 与公钥签名核验的副本写入）。每写完一个**回读整个分区算 SHA-256**，与不可变的私有 `signed_manifest.txt` 比对；首次实际写入后实时落盘每分区进度，遇到停止或失败会明确列出已验证/未写入分区并**锁定 ⑥ 重启**，直到重新执行 ⑤ 补齐并确认全部 8 个分区一致。
 
 ---
 
@@ -322,7 +323,22 @@ App 里的 AVB 逻辑是纯 Java 重写的（`Avb.java` / `AvbKey.java`），在
 
 复现命令：
 
+```bash
+# 离线安全回归测试（无需真机或固件夹具，CI 自动运行）
+mkdir -p apk/build/testclasses
+javac -encoding UTF-8 -source 8 -target 8 -d apk/build/testclasses \
+  apk/src/com/local/avbflash/Avb.java \
+  apk/src/com/local/avbflash/AvbKey.java \
+  apk/src/com/local/avbflash/DeviceOps.java \
+  apk/src/com/local/avbflash/Shell.java \
+  apk/src/com/local/avbflash/WorkflowState.java \
+  apk/src/com/local/avbflash/FlashEngine.java \
+  apk/test/FlashEngineTest.java
+java -cp apk/build/testclasses com.local.avbflash.FlashEngineTest
+```
+
 ```powershell
+# PC 侧实机镜像对拍测试（需本地固件夹具）
 cd apk
 javac -encoding UTF-8 -d testbuild src\com\local\avbflash\Avb.java src\com\local\avbflash\AvbKey.java test\AvbTest.java
 java -cp testbuild AvbTest
@@ -383,6 +399,6 @@ cd apk
 ## 文件
 
 - `apk/AVB-Flash.apk` — 成品
-- `apk/src/com/local/avbflash/` — 源码（`MainActivity` / `Avb` / `AvbKey` / `Shell`）
-- `apk/test/` — PC 侧验证程序
+- `apk/src/com/local/avbflash/` — 源码（`MainActivity` / `FlashEngine` / `WorkflowState` / `DeviceOps` / `Shell` / `Avb` / `AvbKey`）
+- `apk/test/` — 离线回归测试（`FlashEngineTest`）与 PC 侧实机镜像对拍测试（`AvbTest` / `AppPathTest`）
 - `apk/make_payload.ps1` — 旧的「PC 签名 + 手机刷入」流程（手动兜底）
