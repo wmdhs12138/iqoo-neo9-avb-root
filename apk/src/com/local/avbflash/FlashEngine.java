@@ -367,13 +367,17 @@ public final class FlashEngine {
         if (st.operationRunning) {
             for (int i = 0; i < 6; i++) st.enabled[i] = false;
         } else if (st.flashIncomplete) {
-            // 存在未完成刷写时（含从旧版升级），严格拦截 ①~④ 与 ⑥，仅允许 ⑤ 恢复续刷
+            // 存在未完成刷写时（含从旧版升级），严格拦截 ①~④ 与 ⑥；仅当未完成日志与当前清单匹配时才允许 ⑤ 续刷
+            boolean canResume = (manifest != null && journal.matchesManifest(manifest));
             st.enabled[0] = false;
             st.enabled[1] = false;
             st.enabled[2] = false;
             st.enabled[3] = false;
-            st.enabled[4] = (manifest != null);
+            st.enabled[4] = canResume;
             st.enabled[5] = false;
+            if (!canResume && (st.envWarning == null || st.envWarning.isEmpty())) {
+                st.envWarning = "存在未完成刷写日志但与当前私有刷写清单不匹配，已中止续刷并锁定全部操作以保护旧日志与镜像";
+            }
         } else {
             st.enabled[0] = true;
             st.enabled[1] = st.done[0];
@@ -1362,9 +1366,22 @@ public final class FlashEngine {
         }
 
         WorkflowState.FlashJournal existingJournal = store.readFlashJournal();
-        boolean resumingSame = existingJournal != null
-                && existingJournal.isIncomplete()
-                && existingJournal.matchesManifest(manifest);
+        boolean hasIncompleteJournal = existingJournal != null && existingJournal.isIncomplete();
+        boolean resumingSame = hasIncompleteJournal && existingJournal.matchesManifest(manifest);
+
+        if (hasIncompleteJournal && !resumingSame) {
+            // 存在未完成但不匹配的刷写日志：在确认框前立即返回失败，严禁改写旧日志、私有镜像或写入任何分区
+            ui.log("✗ 检测到未完成的刷写日志，但其与当前私有刷写清单不匹配，已中止（未弹出确认框、未写入任何分区）！");
+            ui.log("  旧日志事务: slot=" + existingJournal.slot
+                    + " key=" + existingJournal.keyFpSha256.substring(0, 12)
+                    + " manifest_time=" + existingJournal.manifestTime);
+            ui.log("  当前清单:   slot=" + manifest.identity.slot
+                    + " key=" + manifest.keyFpSha256.substring(0, 12)
+                    + " manifest_time=" + manifest.time);
+            ui.log(existingJournal.summaryText());
+            ui.log("  已完整保留旧日志与原私有镜像，请核对恢复材料后再处理。");
+            return false;
+        }
 
         boolean recoveredLegacy = false;
         if (resumingSame) {
@@ -1376,7 +1393,7 @@ public final class FlashEngine {
                 recoveredLegacy = true;
             }
         } else {
-            // 首次刷写必须在引擎入口强校验 ④ 已完成且与本次刷写清单精确匹配
+            // 无未完成日志：首次刷写必须在引擎入口强校验 ④ 已完成且与本次刷写清单精确匹配
             if (manifest.version != 3) {
                 ui.log("✗ 检测到旧版本（v" + manifest.version + "）刷写清单，首次刷写拒绝复用；请按新流程重新执行 ①~④");
                 return false;
@@ -1399,10 +1416,6 @@ public final class FlashEngine {
             if (!bm.backupDir.equals(s4.get("backup_dir"))) {
                 ui.log("✗ 步骤 ④ 刷写包并非基于当前 ① 备份生成，请重新执行 ④");
                 return false;
-            }
-            if (existingJournal != null && existingJournal.isIncomplete()) {
-                ui.log("⚠ 检测到旧版本未完成的刷写记录，将全量写入当前整套镜像以恢复一致：");
-                ui.log(existingJournal.summaryText());
             }
         }
 

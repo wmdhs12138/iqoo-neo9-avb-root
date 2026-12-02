@@ -80,6 +80,8 @@ public final class FlashEngineTest {
                 () -> testStep5RejectsMissingOrMismatchedStep4WithZeroWrites(stockKey));
         runTest("16. 新边界验收 #5：旧版 v2 升级保留未完成事务材料并完成续刷 + 旧版标记不误认",
                 () -> testUpgradeFromV2PreservesIncompleteRecoveryAndSeparatesLegacyMarkers(stockKey));
+        runTest("17. ⑤ 入口分流：存在未完成但不匹配的日志时在确认框前失败、0 写入、旧日志逐字节不变且保留私有镜像",
+                () -> testMismatchedIncompleteJournalFailsBeforeConfirmAndPreservesState(stockKey));
 
         System.out.println("\n==========================================");
         System.out.println("ALL " + passed + " REGRESSION TESTS PASSED ✔");
@@ -1094,6 +1096,73 @@ public final class FlashEngineTest {
         }
     }
 
+    // =========================================================================
+    // Test 17: 存在未完成但不匹配的日志时，⑤ 在确认框前返回失败，0 写入、旧日志逐字节不变、原私有镜像保留
+    // =========================================================================
+    private static void testMismatchedIncompleteJournalFailsBeforeConfirmAndPreservesState(AvbKey stockKey)
+            throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine setup = env.newEngine();
+            runSteps1To4(env, setup);
+
+            WorkflowState.PrivateStore store = setup.privateStore();
+            WorkflowState.SignedManifest currentManifest = store.readSignedManifest();
+
+            // 记录原私有镜像 SHA-256
+            Map<String, String> stagedShaBefore = new LinkedHashMap<String, String>();
+            for (String p : WorkflowState.PART) {
+                File f = store.stagedImageFile(p);
+                assertTrue(f.isFile(), "staged image exists before test: " + p);
+                stagedShaBefore.put(p, WorkflowState.sha256Local(f));
+            }
+
+            // 写入一份未完成但不匹配的旧日志（例如来自另一套 manifest_time 与另一把 key）
+            WorkflowState.SignedManifest otherManifest = new WorkflowState.SignedManifest(
+                    3, currentManifest.identity,
+                    "1111111111111111111111111111111111111111111111111111111111111111",
+                    "111111111111", "2020-01-01 00:00:00", "", currentManifest.parts);
+            WorkflowState.FlashJournal mismatchedJournal = WorkflowState.FlashJournal.createNew(otherManifest);
+            mismatchedJournal.status = WorkflowState.TxStatus.INTERRUPTED;
+            mismatchedJournal.partStatus.put("boot", WorkflowState.PartStatus.VERIFIED);
+            mismatchedJournal.verifiedSha256.put("boot", currentManifest.parts.get("boot").sha256);
+            store.writeFlashJournal(mismatchedJournal);
+
+            byte[] journalBytesBefore = WorkflowState.readBytes(store.flashJournalFile());
+            assertTrue(journalBytesBefore != null && journalBytesBefore.length > 0, "journal exists before step 5");
+
+            // 检查 UI 状态：存在未完成但不匹配的日志时，①~⑥ 全部锁定
+            FlashEngine eng = env.newEngine();
+            FlashEngine.UiState st = eng.computeUiState();
+            assertTrue(st.flashIncomplete, "flashIncomplete must be true");
+            for (int i = 0; i < 6; i++) {
+                assertFalse(st.enabled[i], "button " + i + " must be disabled on mismatched incomplete journal");
+            }
+
+            // 调用 ⑤：必须在弹出确认框之前即返回失败，且 0 次写入
+            env.confirmCountdownCalled = 0;
+            env.ops.flashOrderLog.clear();
+            assertFalse(eng.runStepFlash(), "step 5 must fail on mismatched incomplete journal");
+            assertEquals(0, env.confirmCountdownCalled, "must fail BEFORE showing confirmation dialog");
+            assertEquals(0, env.ops.flashOrderLog.size(), "partition write count MUST be 0");
+
+            // 断言旧日志逐字节不变
+            byte[] journalBytesAfter = WorkflowState.readBytes(store.flashJournalFile());
+            assertTrue(Arrays.equals(journalBytesBefore, journalBytesAfter),
+                    "old flash_journal.txt MUST remain byte-for-byte identical");
+
+            // 断言全部 8 个原私有镜像保留且逐字节不变
+            for (String p : WorkflowState.PART) {
+                File f = store.stagedImageFile(p);
+                assertTrue(f.isFile(), "staged image MUST remain preserved: " + p);
+                assertEquals(stagedShaBefore.get(p), WorkflowState.sha256Local(f),
+                        "staged image content MUST remain unchanged: " + p);
+            }
+        } finally {
+            env.cleanup();
+        }
+    }
+
     private static int countBackupDirs(File sharedRoot) {
         File[] list = sharedRoot.listFiles();
         if (list == null) return 0;
@@ -1118,6 +1187,7 @@ public final class FlashEngineTest {
         final List<String> logs = new ArrayList<String>();
         boolean acceptConfirm = true;
         boolean acceptReboot = true;
+        int confirmCountdownCalled = 0;
 
         Env(File tempDir, FakeDeviceOps ops) {
             this.tempDir = tempDir;
@@ -1141,6 +1211,7 @@ public final class FlashEngineTest {
 
                         @Override
                         public boolean confirmCountdown(String title, String message, String okLabel) {
+                            confirmCountdownCalled++;
                             return acceptConfirm;
                         }
 
