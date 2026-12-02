@@ -22,18 +22,31 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          if [ ! -d "$SDK" ]; then
+            echo "找不到预装 Android SDK，尝试从 cmdline-tools 安装"
+            SDK="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$SDK/cmdline-tools"
+            curl -fsSL -o /tmp/clt.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q /tmp/clt.zip -d "$SDK/cmdline-tools"
+            mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+          fi
+          SM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          echo "SDK=$SDK"
+          echo "sdkmanager=$SM"
+          [ -n "$SM" ] || { echo "找不到 sdkmanager"; exit 1; }
+          yes | "$SM" --licenses > /dev/null 2>&1 || true
+          "$SM" --install "platforms;android-34" "build-tools;34.0.0" > /dev/null
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          ls "$SDK/build-tools"
 
       - name: Compute version
         id: ver
@@ -96,6 +109,6 @@ jobs:
             AVB 一键 Root（iQOO Neo 9 / PD2338）
 
             - `AVB-Flash-debug.apk`：debug 签名，便于调试
-            - `AVB-Flash-release.apk`：发布签名（由仓库 Secrets 提供密钥）
+            - `AVB-Flash-release.apk`：发布签名（由仓库 Secrets 提供密钥；未配置时为 `-testkey`）
 
             使用前请先阅读 `apk/README.md`。
