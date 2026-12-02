@@ -1,14 +1,12 @@
 package com.local.avbflash;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -22,16 +20,27 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 离线安全回归测试套件（不依赖真机、不依赖外部固件夹具，可在 CI / 本地直接运行）。
+ * 离线安全与工作流回归测试套件（不依赖真机、不依赖外部固件夹具，可在 CI / 本地直接运行）。
  *
- * 覆盖全部 6 项审计发现：
- *  1) [P0] A 槽完成 ①~④ → 模拟重建 Activity（全新 FlashEngine）→ 进入 ⑤ → 断言全部写向 *_a + devinfo，*_b 零写入，且 devinfo 最后写入
- *  2) [P0] 槽位/机型/构建版本不匹配拦截 + 无效槽位拒绝（无默认 _b）
- *  3) [P0] 共享目录伪造 state/s4_ok 注入无效 + Download 恶意文件名拒绝 + Shell stdin 参数传递抗注入实测
- *  4) [P1] 共享 signed/ 同尺寸篡改镜像被忽略（使用已校验私有副本）+ 私有副本损坏拒刷 + 回读不一致中止
- *  5) [P1] 首次写入前允许普通取消；写入中停止/失败持久化每分区进度并禁用重启；恢复流程补刷并验全后解锁重启
- *  6) [P1] ④/⑤ 私钥缺失中止（绝不自动生成新密钥）+ 错私钥指纹拦截 + 镜像内嵌公钥不符拦截
- *  7) [Bug] 原厂 manifest.txt、signed/manifest.txt、signed_backup/manifest.txt 与 README.txt 真实落盘且回读校验，写失败则步骤失败
+ * 16 组完整覆盖：
+ *  - 原有 11 组安全回归（按新六步职责边界适配）：
+ *     1) [P0] A 槽完成 ①~④ → 重建 Activity → ⑤ 仅写 *_a 且 devinfo 最后写
+ *     2) [P0] 设备/版本/槽位变更校验与无默认槽位
+ *     3) [P0] 共享状态隔离、恶意下载文件名拦截与 Shell 参数防注入
+ *     4) [P1] 共享 signed/ 同尺寸篡改被忽略、私有副本损坏拒刷与清单基准回读校验
+ *     5) [P1] 写前普通取消、写中停止持久化进度、重启锁定与恢复续刷
+ *     6) [P1] 私钥缺失/错配在 ④/⑤ 严格中止（绝不自动生成）+ 镜像内嵌公钥不符拦截
+ *     7) [Bug] 当前分区备份 manifest.txt、signed/manifest.txt、导出包 manifest.txt 与 README.txt 写盘与回读核验
+ *     8) [P1] 刷写中断后拦截 ①~④ 保护清单，随后 ⑤ 仍可完整恢复
+ *     9) [P1] ⑤ 写入中重建第二个实例，互斥锁拒绝并发刷写/备份/准备密钥/生成包/重启
+ *    10) [P1] 刷写日志原子替换故障注入（替换前后终止必可读旧或新完整记录）
+ *    11) [P1] 原子移动不支持时保留旧日志、上报失败且停止后续分区写入
+ *  - 新六步边界与升级专项验收（Tests 12~16）：
+ *    12) ③ 仅准备密钥（不读块分区、不重导补丁、尚无可刷写签名包）
+ *    13) ④ 严禁读取块分区（模拟设备拒绝一切块读下仍成功生成并验证完整刷写包）且 ① 的 8 份备份 SHA-256 逐文件不变
+ *    14) ② 完成后删除/替换共享与下载目录补丁 ④ 仍用私有副本；分别篡改 ① 备份、② 私有补丁、③ 密钥，④ 拒绝且 ⑤ 不能消费残留旧包/半成品
+ *    15) 跳过 ④ 或提供不匹配/旧版 ④ 记录直接调 ⑤，分区写入次数严格为 0
+ *    16) 从旧版 v2 升级遇到未完成刷写事务时保留恢复材料、锁定 ①~④ 并可用原事务续刷完成；无未完成事务时不误认旧版 s3_ok/s4_ok
  */
 public final class FlashEngineTest {
 
@@ -39,7 +48,7 @@ public final class FlashEngineTest {
 
     public static void main(String[] args) throws Exception {
         AvbKey stockKey = AvbKey.generate();
-        runTest("1. P0 槽位恢复：A 槽完成 ④ → 重建 Activity → ⑤ 仅写 *_a 且 devinfo 最后写",
+        runTest("1. P0 槽位恢复：A 槽完成 ①~④ → 重建 Activity → ⑤ 仅写 *_a 且 devinfo 最后写",
                 () -> testSlotARecreationAndFlashTargets(stockKey));
         runTest("2. P0 设备/版本/槽位变更校验与无默认槽位",
                 () -> testDeviceBuildSlotMismatchRejection(stockKey));
@@ -51,16 +60,26 @@ public final class FlashEngineTest {
                 () -> testStopCancelInterruptLockoutAndRecovery(stockKey));
         runTest("6. P1 私钥缺失/错配在 ④/⑤ 严格中止（绝不自动生成）",
                 () -> testKeyMissingAndMismatchRejection(stockKey));
-        runTest("7. 确定性缺陷：原厂/签名 manifest.txt 与 README.txt 写盘与回读核验",
+        runTest("7. 确定性缺陷：当前分区备份/刷写包 manifest.txt 与 README.txt 写盘与回读核验",
                 () -> testManifestAndReadmeWrittenAndVerified(stockKey));
         runTest("8. 复审 P1：刷写中断后拦截 ①~④ 保护清单，随后 ⑤ 仍可完整恢复",
                 () -> testInterruptBlocksSteps1To4AndPreservesRecovery(stockKey));
-        runTest("9. 复审 P1：⑤ 写入中重建第二个实例，互斥锁拒绝并发刷写/备份/重签",
+        runTest("9. 复审 P1：⑤ 写入中重建第二个实例，互斥锁拒绝并发任务",
                 () -> testMidFlashRecreationBlocksConcurrentEngine(stockKey));
         runTest("10. 复审 P1：刷写日志原子替换故障注入（替换前后终止必可读旧或新完整记录）",
                 () -> testFlashJournalAtomicReplaceFaultInjection(stockKey));
         runTest("11. 复审 P1：原子移动不支持时保留旧日志、上报失败且停止后续分区写入",
                 () -> testAtomicMoveNotSupportedAbortsBeforeNextPartition(stockKey));
+        runTest("12. 新边界验收 #1：③ 仅准备密钥（可重载且指纹一致，尚无可刷写包，不读块分区）",
+                () -> testStep3PreparesKeyOnlyWithoutPackageOrBlockReads(stockKey));
+        runTest("13. 新边界验收 #2：④ 拒绝一切块分区读取仍生成完整刷写包，且 ① 备份逐文件 SHA-256 不变",
+                () -> testStep4ZeroBlockReadsAndPreservesStep1Backups(stockKey));
+        runTest("14. 新边界验收 #3：共享补丁失效 ④ 仍用私有副本；篡改 ①/②/③ 均拒且 ⑤ 不消费旧包/半成品",
+                () -> testStep4UsesPrivatePatchAndRejectsTamperedInputs(stockKey));
+        runTest("15. 新边界验收 #4：跳过 ④ 或 ④ 记录错配/旧版，直接调用 ⑤ 分区写入次数为 0",
+                () -> testStep5RejectsMissingOrMismatchedStep4WithZeroWrites(stockKey));
+        runTest("16. 新边界验收 #5：旧版 v2 升级保留未完成事务材料并完成续刷 + 旧版标记不误认",
+                () -> testUpgradeFromV2PreservesIncompleteRecoveryAndSeparatesLegacyMarkers(stockKey));
 
         System.out.println("\n==========================================");
         System.out.println("ALL " + passed + " REGRESSION TESTS PASSED ✔");
@@ -78,6 +97,15 @@ public final class FlashEngineTest {
         System.out.println("PASS: " + name);
     }
 
+    /** 完成 ①→②→③→④ 辅助函数 */
+    private static void runSteps1To4(Env env, FlashEngine eng) throws Exception {
+        assertTrue(eng.runStepBackup(), "step 1 backup should succeed");
+        env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+        assertTrue(eng.runStepCheckPatch(), "step 2 check patch should succeed");
+        assertTrue(eng.runStepPrepareKey(), "step 3 prepare key should succeed");
+        assertTrue(eng.runStepBuildSignedPackage(), "step 4 build signed package should succeed");
+    }
+
     // =========================================================================
     // Test 1: A 槽完成 ①~④ → 模拟重建 Activity → ⑤ 仅写 *_a + devinfo，且 devinfo 最后
     // =========================================================================
@@ -85,13 +113,8 @@ public final class FlashEngineTest {
         Env env = createEnv("_a", stockKey);
         try {
             FlashEngine eng1 = env.newEngine();
-            assertTrue(eng1.runStepBackup(), "step 1 backup should succeed");
-            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
-            assertTrue(eng1.runStepCheckPatch(), "step 2 check patch should succeed");
-            assertTrue(eng1.runStepSign(), "step 3 sign should succeed");
-            assertTrue(eng1.runStepBackupSigned(), "step 4 backup signed should succeed");
+            runSteps1To4(env, eng1);
 
-            // 模拟 Android 重建 Activity：丢弃旧 FlashEngine，创建全新实例（无任何内存状态）
             FlashEngine eng2 = env.newEngine();
             FlashEngine.UiState st = eng2.computeUiState();
             assertTrue(st.done[0] && st.done[1] && st.done[2] && st.done[3], "steps 1..4 should restore");
@@ -101,7 +124,6 @@ public final class FlashEngineTest {
             env.ops.flashOrderLog.clear();
             assertTrue(eng2.runStepFlash(), "step 5 flash should succeed on recreated engine");
 
-            // 断言写入目标：严格 8 次，全为 *_a + devinfo，*_b 零写入，devinfo 必须最后写入
             List<String> expectedTargets = Arrays.asList(
                     "/dev/block/by-name/boot_a",
                     "/dev/block/by-name/init_boot_a",
@@ -113,17 +135,14 @@ public final class FlashEngineTest {
                     "/dev/block/by-name/devinfo"
             );
             assertEquals(expectedTargets, env.ops.flashOrderLog, "exact flash targets and order");
-
             for (String dev : env.ops.flashOrderLog) {
                 assertFalse(dev.endsWith("_b"), "must NEVER write to _b slot: " + dev);
             }
 
-            // 校验 B 槽块设备完全未改动（仍为 stockKey 签名）
             byte[] stockPkmd = stockKey.pkmd();
             Avb.verify(env.ops.blockDevices.get("/dev/block/by-name/vbmeta_b"), stockPkmd, "vbmeta");
             Avb.verify(env.ops.blockDevices.get("/dev/block/by-name/boot_b"), stockPkmd, "boot");
 
-            // 校验 A 槽块设备与 devinfo 均已用新生成密钥签名且一致
             String pem = env.ops.readSharedText(env.sharedRoot + "/keys/avb_private.pem");
             AvbKey userKey = AvbKey.fromPkcs8(FlashEngine.pemDecode(pem));
             byte[] userPkmd = userKey.pkmd();
@@ -148,12 +167,10 @@ public final class FlashEngineTest {
     // Test 2: 槽位/机型/构建版本不匹配拦截 + 无默认槽位
     // =========================================================================
     private static void testDeviceBuildSlotMismatchRejection(AvbKey stockKey) throws Exception {
-        // 2a: resolveDeviceNode 拒绝 null / 空 / 无效槽位
         expectThrows(() -> FlashEngine.resolveDeviceNode("boot", null), "null slot");
         expectThrows(() -> FlashEngine.resolveDeviceNode("boot", ""), "empty slot");
         expectThrows(() -> FlashEngine.resolveDeviceNode("boot", "_c"), "invalid slot _c");
 
-        // 2b: 非 PD2338 机型在 ① 即被拒
         Env badDev = createEnv("_a", stockKey);
         try {
             badDev.ops.props.put("ro.product.device", "OTHER_PHONE");
@@ -162,15 +179,9 @@ public final class FlashEngineTest {
             badDev.cleanup();
         }
 
-        // 2c: A 槽完成 ①~④ 后切换实时槽位到 _b → ⑤ 必须中止且零写入
         Env env = createEnv("_a", stockKey);
         try {
-            FlashEngine eng = env.newEngine();
-            assertTrue(eng.runStepBackup(), "step 1");
-            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
-            assertTrue(eng.runStepCheckPatch(), "step 2");
-            assertTrue(eng.runStepSign(), "step 3");
-            assertTrue(eng.runStepBackupSigned(), "step 4");
+            runSteps1To4(env, env.newEngine());
 
             env.ops.props.put("ro.boot.slot_suffix", "_b");
             env.ops.flashOrderLog.clear();
@@ -179,7 +190,6 @@ public final class FlashEngineTest {
             assertFalse(recreated.runStepFlash(), "step 5 must abort when live slot changed to _b");
             assertEquals(0, env.ops.flashOrderLog.size(), "zero writes on slot mismatch");
 
-            // 切回 _a 但修改构建指纹（模拟 OTA）→ ⑤ 同样必须中止
             env.ops.props.put("ro.boot.slot_suffix", "_a");
             env.ops.props.put("ro.build.fingerprint", "vivo/PD2338/PD2338:14/OTA_CHANGED:user/release-keys");
             assertFalse(recreated.runStepFlash(), "step 5 must abort when build fingerprint changed");
@@ -195,13 +205,11 @@ public final class FlashEngineTest {
     private static void testShellInjectionAndSharedStateIsolation(AvbKey stockKey) throws Exception {
         Env env = createEnv("_a", stockKey);
         try {
-            // 3a: 在共享目录伪造旧版 state/s4_ok（带 shell 注入载荷）
             File fakeSharedState = new File(env.sharedRoot, "state/s4_ok");
             WorkflowState.writeTextAtomic(fakeSharedState, "dir='; touch /tmp/pwned; '\n");
             FlashEngine.UiState st = env.newEngine().computeUiState();
             assertFalse(st.done[3], "shared /sdcard/AVBRoot/state/s4_ok must be completely ignored");
 
-            // 3b: Download 含 shell 注入载荷的文件名必须被跳过，仅接受安全文件名
             assertFalse(DeviceOps.isSafeDownloadFilename("a';id;.patched.img"), "single quote rejected");
             assertFalse(DeviceOps.isSafeDownloadFilename("$(id)_patched.img"), "subshell rejected");
             assertFalse(DeviceOps.isSafeDownloadFilename("../patched.img"), "path traversal rejected");
@@ -210,20 +218,17 @@ public final class FlashEngineTest {
 
             FlashEngine eng = env.newEngine();
             assertTrue(eng.runStepBackup(), "step 1");
-            // 放入一个恶意命名的文件和合法命名的补丁到 Download
             env.producePatchedInitBoot(env.downloadRoot + "/evil'; touch /tmp/pwn; patched.img");
             assertFalse(eng.runStepCheckPatch(), "malicious download filename alone must not be picked");
             env.producePatchedInitBoot(env.downloadRoot + "/kernelsu_patched_good.img");
             assertTrue(eng.runStepCheckPatch(), "safe download filename should be picked");
 
-            // 3c: DeviceOps 白名单校验
             expectThrows(() -> DeviceOps.requireValidBlockDevice("/dev/block/by-name/userdata"), "non-whitelist dev");
             expectThrows(() -> DeviceOps.requireValidBlockDevice("/dev/block/by-name/boot_a;id"), "injection dev");
             expectThrows(() -> DeviceOps.requireValidPropName("ro.boot.slot_suffix;id"), "injection prop");
             expectThrows(() -> DeviceOps.requireSafeAbsolutePath("/sdcard/a\nid"), "newline in path");
             expectThrows(() -> DeviceOps.requireSafeAbsolutePath("/sdcard/../etc/passwd"), "dotdot in path");
 
-            // 3d: 真实调用 POSIX sh 验证 Shell.execFixed 对元字符零命令执行
             String shBin = new File("/system/bin/sh").canExecute() ? "/system/bin/sh" : "/bin/sh";
             File canary = new File(env.tempDir, "should_not_exist");
             String hostile = "x'; touch " + canary.getAbsolutePath() + "; $(touch " + canary.getAbsolutePath() + ") #";
@@ -244,19 +249,13 @@ public final class FlashEngineTest {
         Env env = createEnv("_b", stockKey);
         try {
             FlashEngine eng = env.newEngine();
-            assertTrue(eng.runStepBackup(), "step 1");
-            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
-            assertTrue(eng.runStepCheckPatch(), "step 2");
-            assertTrue(eng.runStepSign(), "step 3");
-            assertTrue(eng.runStepBackupSigned(), "step 4");
+            runSteps1To4(env, eng);
 
-            // 4a: 篡改共享目录 /sdcard/AVBRoot/signed/boot.img（保持完全相同尺寸！）
             File sharedBoot = new File(env.sharedRoot, "signed/boot.img");
             byte[] tampered = WorkflowState.readBytes(sharedBoot);
             tampered[128] ^= (byte) 0xFF;
             WorkflowState.writeBytesAtomic(sharedBoot, tampered);
 
-            // ⑤ 必须使用私有已校验副本，写入结果等于私有清单 SHA-256（而不是被篡改的共享文件！）
             WorkflowState.SignedManifest manifest = eng.privateStore().readSignedManifest();
             assertTrue(env.newEngine().runStepFlash(), "step 5 should flash verified private copy");
             String flashedBootSha = env.ops.sha256Device("/dev/block/by-name/boot_b",
@@ -264,7 +263,6 @@ public final class FlashEngineTest {
             assertEquals(manifest.parts.get("boot").sha256, flashedBootSha,
                     "flashed boot must match trusted private manifest, not tampered shared file");
 
-            // 4b: 若私有副本自身损坏（同尺寸改 1 字节），⑤ 必须在写任何分区前中止
             File stagedBoot = eng.privateStore().stagedImageFile("boot");
             byte[] origStaged = WorkflowState.readBytes(stagedBoot);
             byte[] corruptStaged = origStaged.clone();
@@ -274,7 +272,6 @@ public final class FlashEngineTest {
             assertFalse(env.newEngine().runStepFlash(), "corrupted private staged file must abort flash");
             assertEquals(0, env.ops.flashOrderLog.size(), "zero writes when pre-flash manifest check fails");
 
-            // 恢复私有副本，但模拟块设备回读损坏 → 必须在第一个分区即中止并锁定重启
             WorkflowState.writeBytesAtomic(stagedBoot, origStaged);
             env.ops.corruptReadbackPart = "/dev/block/by-name/boot_b";
             assertFalse(env.newEngine().runStepFlash(), "readback mismatch must abort flash");
@@ -293,13 +290,8 @@ public final class FlashEngineTest {
         Env env = createEnv("_a", stockKey);
         try {
             FlashEngine eng = env.newEngine();
-            assertTrue(eng.runStepBackup(), "step 1");
-            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
-            assertTrue(eng.runStepCheckPatch(), "step 2");
-            assertTrue(eng.runStepSign(), "step 3");
-            assertTrue(eng.runStepBackupSigned(), "step 4");
+            runSteps1To4(env, eng);
 
-            // 5a: 倒计时确认取消（首次实际写入前）→ 普通取消，零写入，无残留中断事务
             env.acceptConfirm = false;
             env.ops.flashOrderLog.clear();
             assertFalse(eng.runStepFlash(), "cancelled confirmation should return false");
@@ -307,7 +299,6 @@ public final class FlashEngineTest {
             assertFalse(eng.computeUiState().flashIncomplete, "no incomplete journal on pre-write cancel");
             env.acceptConfirm = true;
 
-            // 5b: 写完 2 个分区（boot_a, init_boot_a）后触发「停止」
             final FlashEngine engInterrupt = env.newEngine();
             env.ops.afterFlashHook = (dev) -> {
                 if ("/dev/block/by-name/init_boot_a".equals(dev)) {
@@ -321,11 +312,9 @@ public final class FlashEngineTest {
             assertEquals(Arrays.asList("/dev/block/by-name/boot_a", "/dev/block/by-name/init_boot_a"),
                     env.ops.flashOrderLog, "only first 2 partitions written before stop");
 
-            // devinfo 位于写入顺序最后，此时必须尚未被改动！
             byte[] devinfoMid = env.ops.blockDevices.get("/dev/block/by-name/devinfo");
             assertEquals(0, Avb.readU32(devinfoMid, 0x94), "devinfo must remain untouched after early stop");
 
-            // 模拟重启 App：读取持久化 FlashJournal，确认重启被彻底锁定
             FlashEngine engRestarted = env.newEngine();
             FlashEngine.UiState midState = engRestarted.computeUiState();
             assertTrue(midState.flashIncomplete, "flashIncomplete must persist across Activity restart");
@@ -336,7 +325,6 @@ public final class FlashEngineTest {
             assertFalse(engRestarted.runStepReboot(), "direct reboot call must be refused");
             assertFalse(env.ops.rebootCalled, "ops.reboot must NOT be called");
 
-            // 5c: 执行恢复续刷：已验证的 2 个分区回读一致跳过重写，补刷剩余 6 个（含最后 devinfo）
             env.ops.flashOrderLog.clear();
             assertTrue(engRestarted.runStepFlash(), "recovery flash must succeed");
             assertEquals(Arrays.asList(
@@ -359,7 +347,7 @@ public final class FlashEngineTest {
     }
 
     // =========================================================================
-    // Test 6: 私钥缺失/错配在 ④ 和 ⑤ 严格中止（绝不自动生成新密钥）
+    // Test 6: 私钥缺失/错配在 ④ 和 ⑤ 严格中止（绝不自动生成新密钥）+ 镜像内嵌公钥不符拦截
     // =========================================================================
     private static void testKeyMissingAndMismatchRejection(AvbKey stockKey) throws Exception {
         Env env = createEnv("_a", stockKey);
@@ -368,31 +356,38 @@ public final class FlashEngineTest {
             assertTrue(eng.runStepBackup(), "step 1");
             env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
             assertTrue(eng.runStepCheckPatch(), "step 2");
-            assertTrue(eng.runStepSign(), "step 3");
+            assertTrue(eng.runStepPrepareKey(), "step 3");
 
             File pemFile = new File(env.sharedRoot, "keys/avb_private.pem");
             String origPem = WorkflowState.readText(pemFile);
             assertTrue(pemFile.delete(), "delete original PEM");
 
-            // 6a: ④ 遇到私钥缺失必须中止，且绝不能重新生成 avb_private.pem！
-            assertFalse(env.newEngine().runStepBackupSigned(), "step 4 must fail when PEM missing");
+            // ④ 遇到私钥缺失必须中止，且绝不能重新生成 avb_private.pem
+            assertFalse(env.newEngine().runStepBuildSignedPackage(), "step 4 must fail when PEM missing");
             assertFalse(pemFile.exists(), "step 4 must NOT auto-generate a new PEM");
 
-            // 6b: ⑤ 遇到私钥缺失同样中止且绝不生成
-            assertFalse(env.newEngine().runStepFlash(), "step 5 must fail when PEM missing");
-            assertFalse(pemFile.exists(), "step 5 must NOT auto-generate a new PEM");
-
-            // 6c: 放入另一把不同密钥的 PEM → ④/⑤ 均必须因公钥指纹不符而中止
+            // 放入另一把不同密钥的 PEM → ④ 必须因与 ③ 指纹不符而中止
             AvbKey wrongKey = AvbKey.generate();
             WorkflowState.writeTextAtomic(pemFile, FlashEngine.toPem(wrongKey.pkcs8));
-            assertFalse(env.newEngine().runStepBackupSigned(), "step 4 must reject wrong PEM");
-            assertFalse(env.newEngine().runStepFlash(), "step 5 must reject wrong PEM");
+            assertFalse(env.newEngine().runStepBuildSignedPackage(), "step 4 must reject wrong PEM");
 
-            // 6d: 放回原 PEM → ④ 正常通过
+            // 放回原 PEM → ④ 正常通过
             WorkflowState.writeTextAtomic(pemFile, origPem);
-            assertTrue(env.newEngine().runStepBackupSigned(), "step 4 succeeds with matching original PEM");
+            assertTrue(env.newEngine().runStepBuildSignedPackage(), "step 4 succeeds with matching original PEM");
 
-            // 6e: 即便私有清单摘要被同步改写，若镜像内嵌公钥（devinfo）与私钥不符，⑤ 仍必须中止
+            // ④ 完成后删掉 PEM 或替换错 PEM → ⑤ 必须中止且绝不自动生成
+            assertTrue(pemFile.delete(), "delete PEM before step 5");
+            env.ops.flashOrderLog.clear();
+            assertFalse(env.newEngine().runStepFlash(), "step 5 must fail when PEM missing");
+            assertFalse(pemFile.exists(), "step 5 must NOT auto-generate PEM");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes when PEM missing");
+
+            WorkflowState.writeTextAtomic(pemFile, FlashEngine.toPem(wrongKey.pkcs8));
+            assertFalse(env.newEngine().runStepFlash(), "step 5 must reject wrong PEM");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes when PEM wrong");
+
+            // 恢复原 PEM，但篡改私有 devinfo 内嵌公钥并同步伪造清单和 s4_ok → ⑤ 仍必须拒绝
+            WorkflowState.writeTextAtomic(pemFile, origPem);
             File stagedDevinfo = eng.privateStore().stagedImageFile("devinfo");
             byte[] forgedDevinfo = WorkflowState.readBytes(stagedDevinfo);
             byte[] wrongPkmd = wrongKey.pkmd();
@@ -405,8 +400,14 @@ public final class FlashEngineTest {
                     "devinfo", forgedDevinfo.length,
                     WorkflowState.sha256Local(stagedDevinfo),
                     WorkflowState.md5Local(stagedDevinfo)));
-            eng.privateStore().writeSignedManifest(new WorkflowState.SignedManifest(
-                    oldM.identity, oldM.keyFpSha256, oldM.keyFpShort, oldM.time, forgedParts));
+            WorkflowState.SignedManifest forgedManifest = new WorkflowState.SignedManifest(
+                    3, oldM.identity, oldM.keyFpSha256, oldM.keyFpShort, oldM.time,
+                    oldM.sourceBackupDir, forgedParts);
+            eng.privateStore().writeSignedManifest(forgedManifest);
+            Map<String, String> s4 = eng.privateStore().readMarker("s4_ok");
+            s4.put("manifest_sha256", forgedManifest.digestSha256());
+            eng.privateStore().writeMarker("s4_ok", s4);
+
             env.ops.flashOrderLog.clear();
             assertFalse(env.newEngine().runStepFlash(),
                     "step 5 must reject image whose embedded public key mismatches private key");
@@ -417,7 +418,7 @@ public final class FlashEngineTest {
     }
 
     // =========================================================================
-    // Test 7: 原厂 manifest.txt、signed/manifest.txt、signed_backup/manifest.txt + README.txt
+    // Test 7: 当前分区备份 manifest.txt、signed/manifest.txt、导出包 manifest.txt + README.txt
     // =========================================================================
     private static void testManifestAndReadmeWrittenAndVerified(AvbKey stockKey) throws Exception {
         Env env = createEnv("_a", stockKey);
@@ -425,43 +426,41 @@ public final class FlashEngineTest {
             FlashEngine eng = env.newEngine();
             assertTrue(eng.runStepBackup(), "step 1");
 
-            // 7a: 检查原厂备份目录中的 manifest.txt 真实存在且含全部 8 分区，且共享根目录无残留 *.tmp
-            Map<String, String> s1 = eng.privateStore().readMarker("s1_ok");
-            String stockBackupDir = s1.get("backup_dir");
-            String stockManifest = env.ops.readSharedText(stockBackupDir + "/manifest.txt");
-            assertTrue(stockManifest != null && stockManifest.contains("devinfo.img")
-                    && stockManifest.contains("recovery.img") && stockManifest.contains("slot=_a"),
-                    "stock backup manifest.txt must exist with all entries and slot");
+            WorkflowState.BackupManifest bm = eng.privateStore().readBackupManifest();
+            assertTrue(bm != null, "private backup_manifest.txt must exist");
+            String backupManifestTxt = env.ops.readSharedText(bm.backupDir + "/manifest.txt");
+            assertTrue(backupManifestTxt != null && backupManifestTxt.contains("当前分区备份")
+                    && backupManifestTxt.contains("devinfo.img")
+                    && backupManifestTxt.contains("recovery.img")
+                    && backupManifestTxt.contains("slot=_a"),
+                    "step 1 backup manifest.txt must exist with all entries and slot");
             assertFalse(new File(env.sharedRoot, "backup_manifest.tmp").exists(),
                     "no stray backup_manifest.tmp in shared root");
 
             env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
             assertTrue(eng.runStepCheckPatch(), "step 2");
-            assertTrue(eng.runStepSign(), "step 3");
+            assertTrue(eng.runStepPrepareKey(), "step 3");
 
-            // 7b: 检查 signed/manifest.txt 真实存在且无残留 manifest.tmp
+            // 模拟写 README.txt 失败 → ④ 必须返回 false 且不提交 s4_ok
+            env.ops.failCopyOutSuffix = "/README.txt";
+            assertFalse(eng.runStepBuildSignedPackage(), "step 4 must fail if README.txt write fails");
+            assertTrue(eng.privateStore().readMarker("s4_ok") == null, "s4_ok must not be committed on failure");
+            env.ops.failCopyOutSuffix = null;
+
+            // 正常完成 ④ → 检查 signed/manifest.txt 与 signed_backup_*/manifest.txt + README.txt
+            assertTrue(eng.runStepBuildSignedPackage(), "step 4 succeeds normally");
             String signedManifest = env.ops.readSharedText(env.sharedRoot + "/signed/manifest.txt");
             assertTrue(signedManifest != null && signedManifest.contains("init_boot.img")
                     && signedManifest.contains("slot=_a"),
                     "signed/manifest.txt must exist and contain slot/entries");
-            assertFalse(new File(env.sharedRoot, "manifest.tmp").exists(),
-                    "no stray manifest.tmp in shared root");
-
-            // 7c: 模拟写 README.txt 失败 → ④ 必须返回 false（不能假报校验一致）
-            env.ops.failCopyOutSuffix = "/README.txt";
-            assertFalse(eng.runStepBackupSigned(), "step 4 must fail if README.txt write fails");
-            env.ops.failCopyOutSuffix = null;
-
-            // 7d: 正常完成 ④ → 检查 signed_backup_*/manifest.txt 与 README.txt 真实存在且内容精确一致
-            assertTrue(eng.runStepBackupSigned(), "step 4 succeeds normally");
             Map<String, String> s4 = eng.privateStore().readMarker("s4_ok");
-            String signedBackupDir = s4.get("dir");
-            String backedManifest = env.ops.readSharedText(signedBackupDir + "/manifest.txt");
-            String backedReadme = env.ops.readSharedText(signedBackupDir + "/README.txt");
-            assertEquals(signedManifest, backedManifest, "backed up manifest.txt must match");
-            assertEquals(FlashEngine.BACKUP_README, backedReadme, "backed up README.txt must match");
-            assertFalse(new File(env.sharedRoot, "backup_readme.tmp").exists(),
-                    "no stray backup_readme.tmp in shared root");
+            String exportDir = s4.get("dir");
+            assertEquals(signedManifest, env.ops.readSharedText(exportDir + "/manifest.txt"),
+                    "exported manifest.txt must match");
+            assertEquals(FlashEngine.BACKUP_README, env.ops.readSharedText(exportDir + "/README.txt"),
+                    "exported README.txt must match");
+            assertFalse(new File(env.sharedRoot, "manifest.tmp").exists(), "no stray manifest.tmp");
+            assertFalse(new File(env.sharedRoot, "backup_readme.tmp").exists(), "no stray backup_readme.tmp");
         } finally {
             env.cleanup();
         }
@@ -474,16 +473,11 @@ public final class FlashEngineTest {
         Env env = createEnv("_a", stockKey);
         try {
             FlashEngine eng1 = env.newEngine();
-            assertTrue(eng1.runStepBackup(), "step 1");
-            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
-            assertTrue(eng1.runStepCheckPatch(), "step 2");
-            assertTrue(eng1.runStepSign(), "step 3");
-            assertTrue(eng1.runStepBackupSigned(), "step 4");
+            runSteps1To4(env, eng1);
 
             String origManifestText = WorkflowState.readText(eng1.privateStore().manifestFile());
             int backupDirCountBefore = countBackupDirs(new File(env.sharedRoot));
 
-            // 写入前 2 个分区（boot_a, init_boot_a）后中断
             final FlashEngine engInterrupt = env.newEngine();
             env.ops.afterFlashHook = (dev) -> {
                 if ("/dev/block/by-name/init_boot_a".equals(dev)) {
@@ -493,7 +487,6 @@ public final class FlashEngineTest {
             assertFalse(engInterrupt.runStepFlash(), "interrupted flash should return false");
             env.ops.afterFlashHook = null;
 
-            // 重建引擎，验证 UI 状态将 ①~④ 与 ⑥ 全部禁用，仅允许 ⑤ 恢复
             FlashEngine eng2 = env.newEngine();
             FlashEngine.UiState st = eng2.computeUiState();
             assertTrue(st.flashIncomplete, "flashIncomplete must be true");
@@ -504,20 +497,18 @@ public final class FlashEngineTest {
             assertTrue(st.enabled[4], "step 5 recovery MUST stay enabled");
             assertFalse(st.enabled[5], "step 6 reboot MUST stay disabled");
 
-            // 引擎入口强制拦截 ①~④，不得删除原清单、不得产生污染的原厂备份
             assertFalse(eng2.runStepBackup(), "step 1 must be rejected at engine entry");
             assertFalse(eng2.runStepCheckPatch(), "step 2 must be rejected at engine entry");
-            assertFalse(eng2.runStepSign(), "step 3 must be rejected at engine entry");
-            assertFalse(eng2.runStepBackupSigned(), "step 4 must be rejected at engine entry");
+            assertFalse(eng2.runStepPrepareKey(), "step 3 must be rejected at engine entry");
+            assertFalse(eng2.runStepBuildSignedPackage(), "step 4 must be rejected at engine entry");
             expectThrows(() -> eng2.privateStore().clearMarkersFrom(1),
                     "PrivateStore.clearMarkersFrom(1) must throw during incomplete flash");
 
             assertEquals(origManifestText, WorkflowState.readText(eng2.privateStore().manifestFile()),
                     "signed_manifest.txt must remain intact after rejected step 1..4");
             assertEquals(backupDirCountBefore, countBackupDirs(new File(env.sharedRoot)),
-                    "no contaminated stock backup dir should be created");
+                    "no contaminated backup dir should be created");
 
-            // 原恢复材料完整保留，⑤ 仍可完整续刷并解锁重启
             env.ops.flashOrderLog.clear();
             assertTrue(eng2.runStepFlash(), "step 5 recovery must still succeed after rejected step 1..4");
             assertEquals(6, env.ops.flashOrderLog.size(), "remaining 6 partitions flushed in recovery");
@@ -535,12 +526,7 @@ public final class FlashEngineTest {
     private static void testMidFlashRecreationBlocksConcurrentEngine(AvbKey stockKey) throws Exception {
         Env env = createEnv("_a", stockKey);
         try {
-            FlashEngine setup = env.newEngine();
-            assertTrue(setup.runStepBackup(), "step 1");
-            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
-            assertTrue(setup.runStepCheckPatch(), "step 2");
-            assertTrue(setup.runStepSign(), "step 3");
-            assertTrue(setup.runStepBackupSigned(), "step 4");
+            runSteps1To4(env, env.newEngine());
 
             final CountDownLatch midWriteEntered = new CountDownLatch(1);
             final CountDownLatch allowContinue = new CountDownLatch(1);
@@ -569,7 +555,6 @@ public final class FlashEngineTest {
 
             assertTrue(midWriteEntered.await(10, TimeUnit.SECONDS), "first flash should reach mid-write");
 
-            // 模拟 Activity 重建：构造第二个独立 FlashEngine 实例指向同一私有目录
             FlashEngine eng2 = env.newEngine();
             assertTrue(eng2.isOperationRunning(), "second instance must observe running operation");
             FlashEngine.UiState midUi = eng2.computeUiState();
@@ -578,15 +563,13 @@ public final class FlashEngineTest {
                 assertFalse(midUi.enabled[i], "button " + i + " must be disabled while operation running");
             }
 
-            // 第二个实例绝不能启动刷写、备份、检查、重新签名或重启
             assertFalse(eng2.runStepFlash(), "second instance MUST NOT start concurrent flash");
             assertFalse(eng2.runStepBackup(), "second instance MUST NOT start concurrent backup");
             assertFalse(eng2.runStepCheckPatch(), "second instance MUST NOT start concurrent patch check");
-            assertFalse(eng2.runStepSign(), "second instance MUST NOT start concurrent sign");
-            assertFalse(eng2.runStepBackupSigned(), "second instance MUST NOT start concurrent backup-signed");
+            assertFalse(eng2.runStepPrepareKey(), "second instance MUST NOT start concurrent prepare-key");
+            assertFalse(eng2.runStepBuildSignedPackage(), "second instance MUST NOT start concurrent build-package");
             assertFalse(eng2.runStepReboot(), "second instance MUST NOT start concurrent reboot");
 
-            // 放行第一个刷写任务，验证其完整收尾且总写入次数严格为 8（零并发写交错）
             allowContinue.countDown();
             t1.join(15000);
             env.ops.afterFlashHook = null;
@@ -607,29 +590,23 @@ public final class FlashEngineTest {
         Env env = createEnv("_a", stockKey);
         try {
             FlashEngine eng = env.newEngine();
-            assertTrue(eng.runStepBackup(), "step 1");
-            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
-            assertTrue(eng.runStepCheckPatch(), "step 2");
-            assertTrue(eng.runStepSign(), "step 3");
+            runSteps1To4(env, eng);
 
             WorkflowState.PrivateStore store = eng.privateStore();
             WorkflowState.SignedManifest manifest = store.readSignedManifest();
 
-            // 写入完整旧记录（boot=VERIFIED, 其余 PENDING）
             WorkflowState.FlashJournal oldJournal = WorkflowState.FlashJournal.createNew(manifest);
             oldJournal.status = WorkflowState.TxStatus.INTERRUPTED;
             oldJournal.partStatus.put("boot", WorkflowState.PartStatus.VERIFIED);
             oldJournal.verifiedSha256.put("boot", manifest.parts.get("boot").sha256);
             store.writeFlashJournal(oldJournal);
 
-            // 构造新记录（boot=VERIFIED, init_boot=WRITING）
             WorkflowState.FlashJournal newJournal = WorkflowState.FlashJournal.createNew(manifest);
             newJournal.status = WorkflowState.TxStatus.IN_PROGRESS;
             newJournal.partStatus.put("boot", WorkflowState.PartStatus.VERIFIED);
             newJournal.verifiedSha256.put("boot", manifest.parts.get("boot").sha256);
             newJournal.partStatus.put("init_boot", WorkflowState.PartStatus.WRITING);
 
-            // 故障点 A：临时文件已落盘同步，但在原子替换前进程崩溃
             final AtomicBoolean oldStillPresentBeforeMove = new AtomicBoolean(false);
             WorkflowState.atomicWriteHook = new WorkflowState.AtomicWriteHook() {
                 @Override
@@ -651,8 +628,7 @@ public final class FlashEngineTest {
                 WorkflowState.atomicWriteHook = null;
             }
             assertTrue(threwBefore, "should simulate crash before atomic move");
-            assertTrue(oldStillPresentBeforeMove.get(),
-                    "old dst file MUST NEVER be deleted before atomic move");
+            assertTrue(oldStillPresentBeforeMove.get(), "old dst file MUST NEVER be deleted before atomic move");
 
             WorkflowState.FlashJournal readAfterCrashBefore = store.readFlashJournal();
             assertTrue(readAfterCrashBefore != null && readAfterCrashBefore.isIncomplete(),
@@ -662,7 +638,6 @@ public final class FlashEngineTest {
             assertEquals(WorkflowState.PartStatus.PENDING, readAfterCrashBefore.partStatus.get("init_boot"),
                     "old record init_boot=PENDING intact");
 
-            // 故障点 B：原子替换刚完成即崩溃
             WorkflowState.atomicWriteHook = new WorkflowState.AtomicWriteHook() {
                 @Override
                 public void beforeAtomicMove(File tmp, File dst) {
@@ -691,7 +666,6 @@ public final class FlashEngineTest {
             assertEquals(WorkflowState.PartStatus.WRITING, readAfterCrashAfter.partStatus.get("init_boot"),
                     "new record init_boot=WRITING intact");
 
-            // 故障点 C：残留损坏的 .tmp 不影响读取主日志文件
             File orphanTmp = new File(store.stateDir, "flash_journal.txt.tmp");
             FileOutputStream fos = new FileOutputStream(orphanTmp);
             fos.write("CORRUPT_TRUNCATED".getBytes(StandardCharsets.UTF_8));
@@ -712,16 +686,11 @@ public final class FlashEngineTest {
         Env env = createEnv("_a", stockKey);
         try {
             FlashEngine setup = env.newEngine();
-            assertTrue(setup.runStepBackup(), "step 1");
-            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
-            assertTrue(setup.runStepCheckPatch(), "step 2");
-            assertTrue(setup.runStepSign(), "step 3");
-            assertTrue(setup.runStepBackupSigned(), "step 4");
+            runSteps1To4(env, setup);
 
             final WorkflowState.PrivateStore store = setup.privateStore();
             final WorkflowState.SignedManifest manifest = store.readSignedManifest();
 
-            // 11a: 直接调用 writeFlashJournal 遇到 AtomicMoveNotSupportedException 必须向上抛异常且保留旧日志
             WorkflowState.FlashJournal baseline = WorkflowState.FlashJournal.createNew(manifest);
             baseline.status = WorkflowState.TxStatus.INTERRUPTED;
             baseline.partStatus.put("boot", WorkflowState.PartStatus.VERIFIED);
@@ -748,7 +717,6 @@ public final class FlashEngineTest {
             assertEquals(WorkflowState.PartStatus.VERIFIED, intact.partStatus.get("boot"), "old boot=VERIFIED");
             assertEquals(WorkflowState.PartStatus.PENDING, intact.partStatus.get("init_boot"), "old init_boot=PENDING");
 
-            // 11b: 刷写流程中，让第 1 个分区（boot_a）完成写入并验证落盘后，强制下一次日志提交不支持原子移动
             store.deleteFlashJournal();
             env.ops.flashOrderLog.clear();
             final WorkflowState.AtomicMover defaultMover = WorkflowState.DEFAULT_ATOMIC_MOVER;
@@ -756,8 +724,6 @@ public final class FlashEngineTest {
             WorkflowState.atomicMover = (tmp, dst) -> {
                 if (dst.getName().equals("flash_journal.txt")) {
                     journalMoves[0]++;
-                    // 第 1 次=boot WRITING, 第 2 次=boot WRITTEN, 第 3 次=boot VERIFIED；
-                    // 第 4 次=init_boot WRITING（在写 init_boot_a 之前！）→ 强制失败
                     if (journalMoves[0] >= 4) {
                         throw new AtomicMoveNotSupportedException(
                                 tmp.getPath(), dst.getPath(), "simulated atomic move unsupported");
@@ -772,7 +738,6 @@ public final class FlashEngineTest {
                 WorkflowState.atomicMover = WorkflowState.DEFAULT_ATOMIC_MOVER;
             }
 
-            // 断言：仅写了 boot_a，绝未启动 init_boot_a 的分区写入；且磁盘旧日志完整保留 boot=VERIFIED, init_boot=PENDING
             assertEquals(Collections.singletonList("/dev/block/by-name/boot_a"),
                     env.ops.flashOrderLog, "next partition write (init_boot_a) MUST NOT start");
             WorkflowState.FlashJournal saved = store.readFlashJournal();
@@ -784,6 +749,347 @@ public final class FlashEngineTest {
             assertFalse(env.newEngine().computeUiState().enabled[5], "reboot must remain disabled");
         } finally {
             WorkflowState.atomicMover = WorkflowState.DEFAULT_ATOMIC_MOVER;
+            env.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 12 (新边界验收 #1): ③ 完成后密钥可重新加载且指纹一致，本轮尚无可刷写签名包，不读块分区
+    // =========================================================================
+    private static void testStep3PreparesKeyOnlyWithoutPackageOrBlockReads(AvbKey stockKey) throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine eng = env.newEngine();
+            assertTrue(eng.runStepBackup(), "step 1");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng.runStepCheckPatch(), "step 2");
+
+            // 禁止 ③ 读取任何块分区，同时删掉共享目录补丁证明 ③ 绝不重新导入补丁
+            assertTrue(new File(env.sharedRoot, "work/init_boot_patched.img").delete(), "delete shared patch");
+            env.ops.blockReadCount = 0;
+            env.ops.rejectAllBlockReads = true;
+            try {
+                assertTrue(eng.runStepPrepareKey(), "step 3 must succeed without reading block devices or shared patch");
+                assertEquals(0, env.ops.blockReadCount, "step 3 must perform 0 block device reads");
+            } finally {
+                env.ops.rejectAllBlockReads = false;
+            }
+
+            // 核对密钥可重新加载且完整公钥指纹一致
+            Map<String, String> s3 = eng.privateStore().readMarker("s3_ok");
+            assertTrue(s3 != null && WorkflowState.SCHEMA_VERSION.equals(s3.get("schema_version"))
+                    && FlashEngine.ROLE_KEY_READY.equals(s3.get("role")),
+                    "s3_ok must record v3 key_ready role");
+            String pem = env.ops.readSharedText(env.sharedRoot + "/keys/avb_private.pem");
+            AvbKey reloaded = AvbKey.fromPkcs8(FlashEngine.pemDecode(pem));
+            String reloadedFp = WorkflowState.sha256Hex(reloaded.pkmd());
+            assertEquals(reloadedFp, s3.get("fp_sha256"), "reloaded key fingerprint must match s3_ok");
+
+            // 断言本轮尚无可刷写的签名包
+            assertTrue(eng.privateStore().readSignedManifest() == null,
+                    "no signed_manifest.txt should exist after step 3");
+            assertTrue(eng.privateStore().readMarker("s4_ok") == null,
+                    "no s4_ok should exist after step 3");
+            for (String p : WorkflowState.PART) {
+                assertFalse(eng.privateStore().stagedImageFile(p).exists(),
+                        "no staged signed image should exist after step 3: " + p);
+            }
+            FlashEngine.UiState st = eng.computeUiState();
+            assertTrue(st.done[0] && st.done[1] && st.done[2], "steps 1..3 done");
+            assertFalse(st.done[3], "step 4 not done");
+            assertTrue(st.enabled[3], "step 4 enabled");
+            assertFalse(st.enabled[4], "step 5 MUST remain disabled after step 3");
+        } finally {
+            env.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 13 (新边界验收 #2): 完成 ①②③ 后拒绝全部块分区读取，④ 仍能生成并验证完整刷写包，
+    // 且 ① 的 8 份备份在 ④ 前后逐文件 SHA-256 相同
+    // =========================================================================
+    private static void testStep4ZeroBlockReadsAndPreservesStep1Backups(AvbKey stockKey) throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine eng = env.newEngine();
+            assertTrue(eng.runStepBackup(), "step 1");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng.runStepCheckPatch(), "step 2");
+            assertTrue(eng.runStepPrepareKey(), "step 3");
+
+            // 记录 ① 备份目录中 8 份镜像在 ④ 执行前的 SHA-256
+            WorkflowState.BackupManifest bm = eng.privateStore().readBackupManifest();
+            Map<String, String> beforeBackupSha = new LinkedHashMap<String, String>();
+            for (String p : WorkflowState.PART) {
+                String path = bm.backupDir + "/" + p + ".img";
+                String sha = env.ops.sha256File(path);
+                assertEquals(bm.parts.get(p).sha256, sha, "backup sha matches manifest before step 4: " + p);
+                beforeBackupSha.put(p, sha);
+            }
+
+            // 强制模拟设备拒绝一切块分区读取（deviceSize / readBlocks / dump / sha256Device 全抛异常）
+            env.ops.blockReadCount = 0;
+            env.ops.rejectAllBlockReads = true;
+            try {
+                assertTrue(eng.runStepBuildSignedPackage(),
+                        "step 4 MUST build and verify full flash package with ALL block reads rejected");
+                assertEquals(0, env.ops.blockReadCount,
+                        "step 4 MUST perform strictly 0 block device reads");
+            } finally {
+                env.ops.rejectAllBlockReads = false;
+            }
+
+            // 断言 ① 的 8 份备份在 ④ 前后逐文件 SHA-256 完全相同（原样保留）
+            for (String p : WorkflowState.PART) {
+                String afterSha = env.ops.sha256File(bm.backupDir + "/" + p + ".img");
+                assertEquals(beforeBackupSha.get(p), afterSha,
+                        "step 1 backup file MUST remain byte-for-byte identical after step 4: " + p);
+            }
+
+            // 验证 ④ 生成的 7 个 AVB 镜像 + devinfo.img + 刷写清单全部合法且可正常执行 ⑤
+            WorkflowState.SignedManifest manifest = eng.privateStore().readSignedManifest();
+            assertTrue(manifest != null && manifest.version == 3, "v3 signed manifest created");
+            String pem = env.ops.readSharedText(env.sharedRoot + "/keys/avb_private.pem");
+            byte[] userPkmd = AvbKey.fromPkcs8(FlashEngine.pemDecode(pem)).pkmd();
+            for (String p : WorkflowState.PART) {
+                File staged = eng.privateStore().stagedImageFile(p);
+                assertTrue(staged.isFile(), "staged image exists: " + p);
+                assertEquals(null, FlashEngine.verifyStagedImageMatchesKey(p, staged, userPkmd),
+                        "staged image cryptographic check: " + p);
+            }
+            System.out.println("  [EVIDENCE] step 4 blockReadCount=" + env.ops.blockReadCount
+                    + " (rejectAllBlockReads=true), all 8 step-1 backup SHA-256 unchanged.");
+
+            assertTrue(env.newEngine().runStepFlash(), "step 5 flashes package built offline by step 4");
+        } finally {
+            env.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 14 (新边界验收 #3): ② 后替换/删除共享目录补丁 ④ 仍用私有副本；
+    // 分别改动 ① 备份、② 私有补丁、③ 密钥，④ 均拒绝且 ⑤ 不能消费残留旧包或半成品
+    // =========================================================================
+    private static void testStep4UsesPrivatePatchAndRejectsTamperedInputs(AvbKey stockKey) throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine eng = env.newEngine();
+            assertTrue(eng.runStepBackup(), "step 1");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng.runStepCheckPatch(), "step 2");
+            assertTrue(eng.runStepPrepareKey(), "step 3");
+
+            // 14a: 删除共享 work/init_boot_patched.img 并在 Download 放入篡改文件 → ④ 仍使用 ② 验收的私有副本
+            File sharedPatch = new File(env.sharedRoot, "work/init_boot_patched.img");
+            assertTrue(sharedPatch.delete(), "delete shared patch after step 2");
+            WorkflowState.writeTextAtomic(new File(env.downloadRoot, "kernelsu_patched_tampered.img"), "NOT_A_BOOT_IMG");
+            assertTrue(eng.runStepBuildSignedPackage(), "step 4 must use step 2 private patch even if shared patch deleted");
+
+            // 再把共享补丁替换成不同内容 → ④ 仍成功且产出与 ② 私有副本一致
+            WorkflowState.writeTextAtomic(sharedPatch, "GARBAGE_SHARED_PATCH");
+            assertTrue(eng.runStepBuildSignedPackage(), "step 4 must ignore tampered shared patch");
+
+            WorkflowState.BackupManifest bm = eng.privateStore().readBackupManifest();
+
+            // 14b: 篡改 ① 的一份备份（boot.img）→ ④ 拒绝，且 ⑤ 不能消费残留旧包（0 写入）
+            File backupBoot = new File(bm.backupDir, "boot.img");
+            byte[] origBackupBoot = WorkflowState.readBytes(backupBoot);
+            byte[] tamperedBackupBoot = origBackupBoot.clone();
+            tamperedBackupBoot[64] ^= (byte) 0xAA;
+            WorkflowState.writeBytesAtomic(backupBoot, tamperedBackupBoot);
+
+            assertFalse(eng.runStepBuildSignedPackage(), "step 4 must reject tampered step 1 backup");
+            env.ops.flashOrderLog.clear();
+            assertFalse(env.newEngine().runStepFlash(), "step 5 must NOT consume stale package after failed step 4 (backup tamper)");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes after backup tamper");
+
+            // 恢复 ① 备份并重新生成正常包
+            WorkflowState.writeBytesAtomic(backupBoot, origBackupBoot);
+            assertTrue(eng.runStepBuildSignedPackage(), "step 4 recovers once backup restored");
+
+            // 14c: 篡改 ② 的私有补丁 → ④ 拒绝，且 ⑤ 不能消费残留旧包（0 写入）
+            File privPatch = eng.privateStore().privatePatchedInitBootFile();
+            byte[] origPrivPatch = WorkflowState.readBytes(privPatch);
+            byte[] tamperedPrivPatch = origPrivPatch.clone();
+            tamperedPrivPatch[1024] ^= (byte) 0x55;
+            WorkflowState.writeBytesAtomic(privPatch, tamperedPrivPatch);
+
+            assertFalse(eng.runStepBuildSignedPackage(), "step 4 must reject tampered step 2 private patch");
+            env.ops.flashOrderLog.clear();
+            assertFalse(env.newEngine().runStepFlash(), "step 5 must NOT consume stale package after failed step 4 (patch tamper)");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes after private patch tamper");
+
+            // 恢复 ② 私有补丁并重新生成正常包
+            WorkflowState.writeBytesAtomic(privPatch, origPrivPatch);
+            assertTrue(eng.runStepBuildSignedPackage(), "step 4 recovers once private patch restored");
+
+            // 14d: 篡改 ③ 的密钥（换成另一把密钥）→ ④ 拒绝，且 ⑤ 不能消费残留旧包（0 写入）
+            File pemFile = new File(env.sharedRoot, "keys/avb_private.pem");
+            AvbKey otherKey = AvbKey.generate();
+            WorkflowState.writeTextAtomic(pemFile, FlashEngine.toPem(otherKey.pkcs8));
+
+            assertFalse(eng.runStepBuildSignedPackage(), "step 4 must reject mismatched step 3 key");
+            env.ops.flashOrderLog.clear();
+            assertFalse(env.newEngine().runStepFlash(), "step 5 must NOT consume stale package after failed step 4 (key tamper)");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes after key tamper");
+        } finally {
+            env.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 15 (新边界验收 #4): 跳过 ④ 或提供与本轮清单不匹配的 ④ 记录，直接调用 ⑤，写入次数必须为 0
+    // =========================================================================
+    private static void testStep5RejectsMissingOrMismatchedStep4WithZeroWrites(AvbKey stockKey) throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine eng = env.newEngine();
+            assertTrue(eng.runStepBackup(), "step 1");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng.runStepCheckPatch(), "step 2");
+            assertTrue(eng.runStepPrepareKey(), "step 3");
+
+            // 15a: 直接跳过 ④ 调用 ⑤ → 拒绝且写入次数为 0
+            env.ops.flashOrderLog.clear();
+            assertFalse(eng.runStepFlash(), "step 5 must abort when step 4 skipped");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes when step 4 skipped");
+
+            // 完成 ④ 后制造几种不匹配的 s4_ok 场景
+            assertTrue(eng.runStepBuildSignedPackage(), "step 4");
+            Map<String, String> validS4 = eng.privateStore().readMarker("s4_ok");
+
+            // 15b: s4_ok 的 manifest_sha256 与当前私有清单不匹配 → 拒绝且 0 写入
+            Map<String, String> badShaS4 = new LinkedHashMap<String, String>(validS4);
+            badShaS4.put("manifest_sha256",
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+            eng.privateStore().writeMarker("s4_ok", badShaS4);
+            env.ops.flashOrderLog.clear();
+            assertFalse(env.newEngine().runStepFlash(), "step 5 must reject mismatched manifest_sha256 in s4_ok");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes on mismatched s4_ok");
+
+            // 15c: s4_ok 退化为旧版 v2 格式（无 schema_version=3 / role=signed_package）→ 拒绝且 0 写入
+            Map<String, String> legacyS4 = new LinkedHashMap<String, String>();
+            legacyS4.put("dir", validS4.get("dir"));
+            legacyS4.put("key_fp_sha256", validS4.get("key_fp_sha256"));
+            legacyS4.put("slot", "_a");
+            legacyS4.put("time", validS4.get("time"));
+            eng.privateStore().writeMarker("s4_ok", legacyS4);
+            env.ops.flashOrderLog.clear();
+            assertFalse(env.newEngine().runStepFlash(), "step 5 must reject legacy v2 s4_ok on first flash");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes on legacy v2 s4_ok");
+
+            // 15d: 删除 s4_ok（保留清单和私有镜像，模拟绕过 ④）→ 拒绝且 0 写入
+            assertTrue(eng.privateStore().markerFile("s4_ok").delete(), "delete s4_ok");
+            env.ops.flashOrderLog.clear();
+            assertFalse(env.newEngine().runStepFlash(), "step 5 must reject missing s4_ok even if staged images exist");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes when s4_ok missing");
+        } finally {
+            env.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 16 (新边界验收 #5): 升级时遇到旧版 v2 未完成刷写事务，保留恢复材料并允许 ⑤ 续刷完成；
+    // 若无未完成事务，旧版 v2 s3_ok/s4_ok 不得被误认为新版已完成
+    // =========================================================================
+    private static void testUpgradeFromV2PreservesIncompleteRecoveryAndSeparatesLegacyMarkers(AvbKey stockKey)
+            throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            // 先用正常流程产出 8 个有效私有镜像和匹配密钥，再改写成旧版 v2 磁盘布局
+            FlashEngine setup = env.newEngine();
+            runSteps1To4(env, setup);
+
+            WorkflowState.PrivateStore store = setup.privateStore();
+            WorkflowState.SignedManifest v3m = store.readSignedManifest();
+            Map<String, String> v3s4 = store.readMarker("s4_ok");
+
+            // 构造旧版 v2 私有状态：version=2 清单 + 无 schema_version 的 s1_ok/s2_ok/s3_ok/s4_ok，且无 backup_manifest.txt
+            WorkflowState.SignedManifest v2m = new WorkflowState.SignedManifest(
+                    2, v3m.identity, v3m.keyFpSha256, v3m.keyFpShort, v3m.time, "", v3m.parts);
+            store.writeSignedManifest(v2m);
+            assertTrue(store.backupManifestFile().delete(), "remove v3 backup_manifest.txt to emulate v2");
+
+            Map<String, String> legS1 = new LinkedHashMap<String, String>();
+            v2m.identity.writeTo(legS1);
+            legS1.put("raw_sha256", env.ops.sha256File(env.sharedRoot + "/work/init_boot_raw.img"));
+            legS1.put("time", v2m.time);
+            store.writeMarker("s1_ok", legS1);
+
+            Map<String, String> legS3 = new LinkedHashMap<String, String>();
+            v2m.identity.writeTo(legS3);
+            legS3.put("fp_sha256", v2m.keyFpSha256);
+            legS3.put("fp_short", v2m.keyFpShort);
+            legS3.put("time", v2m.time);
+            store.writeMarker("s3_ok", legS3);
+
+            Map<String, String> legS4 = new LinkedHashMap<String, String>();
+            legS4.put("dir", v3s4.get("dir"));
+            legS4.put("key_fp_sha256", v2m.keyFpSha256);
+            legS4.put("slot", "_a");
+            legS4.put("time", v2m.time);
+            store.writeMarker("s4_ok", legS4);
+
+            // 16a: 无未完成刷写事务时，旧版 v2 s3_ok/s4_ok 不得被误认为新版已完成，且不删除旧文件
+            FlashEngine afterUpgradeIdle = env.newEngine();
+            FlashEngine.UiState idleSt = afterUpgradeIdle.computeUiState();
+            assertFalse(idleSt.done[2], "legacy v2 s3_ok must not be treated as v3 step 3 done");
+            assertFalse(idleSt.done[3], "legacy v2 s4_ok must not be treated as v3 step 4 done");
+            assertFalse(idleSt.enabled[4], "step 5 must be disabled on idle v2 upgrade");
+            assertTrue(store.manifestFile().isFile(), "upgrade must NOT delete existing signed_manifest.txt");
+            env.ops.flashOrderLog.clear();
+            assertFalse(afterUpgradeIdle.runStepFlash(), "first flash must reject legacy v2 state");
+            assertEquals(0, env.ops.flashOrderLog.size(), "zero writes on idle v2 state");
+
+            // 16b: 模拟升级前正在刷写并在写入 2 个分区（boot_a, init_boot_a）后中断
+            assertTrue(env.ops.flashFileToDevice(store.stagedImageFile("boot"), "/dev/block/by-name/boot_a").ok,
+                    "pre-write boot_a");
+            assertTrue(env.ops.flashFileToDevice(store.stagedImageFile("init_boot"), "/dev/block/by-name/init_boot_a").ok,
+                    "pre-write init_boot_a");
+            WorkflowState.FlashJournal v2Journal = WorkflowState.FlashJournal.createNew(v2m);
+            v2Journal.status = WorkflowState.TxStatus.INTERRUPTED;
+            v2Journal.partStatus.put("boot", WorkflowState.PartStatus.VERIFIED);
+            v2Journal.verifiedSha256.put("boot", v2m.parts.get("boot").sha256);
+            v2Journal.partStatus.put("init_boot", WorkflowState.PartStatus.VERIFIED);
+            v2Journal.verifiedSha256.put("init_boot", v2m.parts.get("init_boot").sha256);
+            store.writeFlashJournal(v2Journal);
+
+            // 新版引擎启动：必须保留 v2 清单/日志/私有镜像、锁定 ①~④ 与 ⑥、开放 ⑤ 续刷
+            FlashEngine upgraded = env.newEngine();
+            FlashEngine.UiState recSt = upgraded.computeUiState();
+            assertTrue(recSt.flashIncomplete, "must detect incomplete pre-upgrade flash transaction");
+            assertFalse(recSt.enabled[0], "step 1 locked during upgraded recovery");
+            assertFalse(recSt.enabled[1], "step 2 locked during upgraded recovery");
+            assertFalse(recSt.enabled[2], "step 3 locked during upgraded recovery");
+            assertFalse(recSt.enabled[3], "step 4 locked during upgraded recovery");
+            assertTrue(recSt.enabled[4], "step 5 recovery MUST be enabled after upgrade");
+            assertFalse(recSt.enabled[5], "step 6 reboot locked during upgraded recovery");
+
+            assertTrue(store.manifestFile().isFile(), "v2 manifest preserved");
+            assertTrue(store.flashJournalFile().isFile(), "v2 flash journal preserved");
+            for (String p : WorkflowState.PART) {
+                assertTrue(store.stagedImageFile(p).isFile(), "v2 staged image preserved: " + p);
+            }
+            assertFalse(upgraded.runStepBackup(), "step 1 rejected during upgraded recovery");
+            assertFalse(upgraded.runStepPrepareKey(), "step 3 rejected during upgraded recovery");
+            assertFalse(upgraded.runStepBuildSignedPackage(), "step 4 rejected during upgraded recovery");
+
+            // ⑤ 用原 v2 事务材料续刷剩余 6 个分区并解锁 ⑥ 重启
+            env.ops.flashOrderLog.clear();
+            assertTrue(upgraded.runStepFlash(), "step 5 recovery from upgraded v2 transaction MUST succeed");
+            assertEquals(Arrays.asList(
+                    "/dev/block/by-name/vendor_boot_a",
+                    "/dev/block/by-name/dtbo_a",
+                    "/dev/block/by-name/recovery_a",
+                    "/dev/block/by-name/vbmeta_system_a",
+                    "/dev/block/by-name/vbmeta_a",
+                    "/dev/block/by-name/devinfo"
+            ), env.ops.flashOrderLog, "upgraded recovery must skip 2 verified and finish remaining 6");
+
+            FlashEngine.UiState doneSt = upgraded.computeUiState();
+            assertFalse(doneSt.flashIncomplete, "flashIncomplete cleared after upgraded recovery");
+            assertTrue(doneSt.done[4] && doneSt.enabled[5], "reboot unlocked after upgraded recovery");
+        } finally {
             env.cleanup();
         }
     }
@@ -877,7 +1183,6 @@ public final class FlashEngineTest {
         ops.props.put("ro.boot.verifiedbootstate", "green");
         ops.props.put("ro.boot.vbmeta.device_state", "locked");
 
-        // 创建两槽同尺寸的有效 AVB2 模拟块设备（含共用 devinfo）
         byte[] devinfo = new byte[4096];
         ops.blockDevices.put("/dev/block/by-name/devinfo", devinfo);
 
@@ -961,7 +1266,7 @@ public final class FlashEngineTest {
             descBytes = new byte[0];
         }
 
-        int authSize = 320; // 32 hash + 256 sig + 32 pad (64B aligned)
+        int authSize = 320;
         int rawAux = descBytes.length + pkmd.length;
         int auxSize = ((rawAux + 63) / 64) * 64;
         byte[] v = new byte[256 + authSize + auxSize];
@@ -998,9 +1303,19 @@ public final class FlashEngineTest {
         final List<String> flashOrderLog = new ArrayList<String>();
         boolean root = true;
         boolean rebootCalled = false;
+        boolean rejectAllBlockReads = false;
+        int blockReadCount = 0;
         String corruptReadbackPart = null;
         String failCopyOutSuffix = null;
         AfterFlashHook afterFlashHook = null;
+        File downloadDirRef;
+
+        private void recordBlockRead(String op, String dev) {
+            blockReadCount++;
+            if (rejectAllBlockReads) {
+                throw new AssertionError("FORBIDDEN BLOCK DEVICE READ (" + op + "): " + dev);
+            }
+        }
 
         @Override
         public boolean isRoot() {
@@ -1022,6 +1337,7 @@ public final class FlashEngineTest {
         @Override
         public long deviceSize(String dev) {
             DeviceOps.requireValidBlockDevice(dev);
+            recordBlockRead("deviceSize", dev);
             byte[] b = blockDevices.get(dev);
             return b == null ? -1 : b.length;
         }
@@ -1029,6 +1345,9 @@ public final class FlashEngineTest {
         @Override
         public byte[] readBlocks(String sourcePath, long blockSkip, int blockCount) {
             DeviceOps.requireSafeAbsolutePath(sourcePath);
+            if (sourcePath.startsWith("/dev/block/")) {
+                recordBlockRead("readBlocks", sourcePath);
+            }
             int off = (int) (blockSkip * 4096L);
             int len = blockCount * 4096;
             byte[] dev = blockDevices.get(sourcePath);
@@ -1060,6 +1379,7 @@ public final class FlashEngineTest {
         public OpResult dumpDeviceToFile(String dev, String dstPath) {
             DeviceOps.requireValidBlockDevice(dev);
             DeviceOps.requireSafeAbsolutePath(dstPath);
+            recordBlockRead("dumpDeviceToFile", dev);
             byte[] b = blockDevices.get(dev);
             if (b == null) return OpResult.failure("device not found");
             try {
@@ -1074,6 +1394,7 @@ public final class FlashEngineTest {
         public OpResult dumpDevicePrefixToFile(String dev, String dstPath, long blockCount, long exactSize) {
             DeviceOps.requireValidBlockDevice(dev);
             DeviceOps.requireSafeAbsolutePath(dstPath);
+            recordBlockRead("dumpDevicePrefixToFile", dev);
             byte[] b = blockDevices.get(dev);
             if (b == null || exactSize > b.length) return OpResult.failure("bad device/size");
             try {
@@ -1122,6 +1443,7 @@ public final class FlashEngineTest {
         @Override
         public String sha256Device(String dev, long bytes) {
             DeviceOps.requireValidBlockDevice(dev);
+            recordBlockRead("sha256Device", dev);
             byte[] b = blockDevices.get(dev);
             if (b == null || bytes > b.length) return "";
             if (dev.equals(corruptReadbackPart)) {
@@ -1137,18 +1459,21 @@ public final class FlashEngineTest {
         @Override
         public String sha256File(String path) {
             DeviceOps.requireSafeAbsolutePath(path);
+            if (path.startsWith("/dev/block/")) recordBlockRead("sha256File", path);
             return WorkflowState.sha256Local(new File(path));
         }
 
         @Override
         public String md5File(String path) {
             DeviceOps.requireSafeAbsolutePath(path);
+            if (path.startsWith("/dev/block/")) recordBlockRead("md5File", path);
             return WorkflowState.md5Local(new File(path));
         }
 
         @Override
         public long fileSize(String path) {
             DeviceOps.requireSafeAbsolutePath(path);
+            if (path.startsWith("/dev/block/")) recordBlockRead("fileSize", path);
             File f = new File(path);
             return f.isFile() ? f.length() : -1;
         }
@@ -1162,7 +1487,7 @@ public final class FlashEngineTest {
 
         @Override
         public long freeSpaceKb(String path) {
-            return 10L * 1024L * 1024L; // 10 GB
+            return 10L * 1024L * 1024L;
         }
 
         @Override
@@ -1181,19 +1506,12 @@ public final class FlashEngineTest {
         @Override
         public String readSharedText(String path) {
             DeviceOps.requireSafeAbsolutePath(path);
+            if (path.startsWith("/dev/block/")) recordBlockRead("readSharedText", path);
             return WorkflowState.readText(new File(path));
         }
 
         @Override
         public List<String> listDownloadFiles() {
-            // Find any directory ending with sdcard_Download isn't needed if we keep reference,
-            // but simpler: inspect parent temp dir? Let's pass via list in downloadDir:
-            return listDownloadImpl();
-        }
-
-        File downloadDirRef;
-
-        private List<String> listDownloadImpl() {
             if (downloadDirRef == null || !downloadDirRef.isDirectory()) {
                 return Collections.emptyList();
             }
@@ -1214,11 +1532,13 @@ public final class FlashEngineTest {
 
         @Override
         public OpResult copySharedFile(String srcPath, String dstPath) {
+            if (srcPath.startsWith("/dev/block/")) recordBlockRead("copySharedFile", srcPath);
             return copyFileRaw(new File(srcPath), new File(dstPath));
         }
 
         @Override
         public OpResult copySharedToPrivate(String srcPath, File dstPrivateFile) {
+            if (srcPath.startsWith("/dev/block/")) recordBlockRead("copySharedToPrivate", srcPath);
             return copyFileRaw(new File(srcPath), dstPrivateFile);
         }
 

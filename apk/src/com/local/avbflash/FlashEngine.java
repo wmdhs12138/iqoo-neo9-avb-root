@@ -1,13 +1,14 @@
 package com.local.avbflash;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
@@ -22,20 +23,24 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * AVB 一键 Root 核心业务引擎（纯 Java，无 Android UI 依赖，可完整离线单测）。
  *
- * 关键安全保证：
- *  1) 无默认槽位：每次签名/备份/刷写均实时读取设备机型、构建版本与槽位，并与私有状态比对。
- *  2) 私有状态隔离：步骤标记、签名清单、私有镜像副本、刷写进度日志均存于应用私有目录。
- *  3) 信任基准一致：③ 生成私有清单（含 8 分区 SHA-256、槽位、公钥指纹）并暂存私有副本；
- *     ⑤ 刷前校验全部私有副本，直接从私有副本刷写，并将回读 SHA-256 与同一份私有清单比对。
- *  4) 写入顺序与中断保护：先写 7 个槽位分区，最后写两槽共用的 devinfo；首次实际写入后持久化
- *     每分区进度，遇到停止/失败明确报告状态并在恢复确认整套一致前禁用重启。
- *  5) 密钥严格校验：仅允许在 ③ 显式生成密钥；④/⑤ 私钥缺失或与清单/镜像公钥不符时立即中止。
- *  6) 清单/说明写校验：直接写目标路径、检查返回值并读回核验内容。
+ * 六步职责边界（Schema v3）：
+ *  ① 备份当前分区：导出当前槽位 7 个分区 + 共用 devinfo，保存私有备份清单（大小 + SHA-256），导出 init_boot_raw。
+ *  ② 验收修补后的 init_boot：核对 ① raw 摘要，仅由 ② 从共享/下载目录导入补丁并保存私有副本。
+ *  ③ 准备签名密钥：加载已有或显式生成 RSA-2048 密钥，验证密钥对，记录完整公钥指纹并提醒机外备份；
+ *     不重导补丁、不读块分区、不生成签名镜像。
+ *  ④ 签名备份镜像并生成刷写包：严禁读取任何块分区；按私有记录校验 ① 的 8 份备份、② 的私有补丁与 ③ 的密钥，
+ *     基于校验后的副本生成 7 个签名镜像 + devinfo.img + 刷写清单并导出可回读验证的整包备份（① 备份原样保留）。
+ *  ⑤ 刷入并验证：首次刷写强校验 ④ 完成记录与本次刷写清单一致；先写 7 个槽位分区、最后写 devinfo；
+ *     支持中断续刷与旧版 v2 升级恢复（恢复期间锁定 ①~④ 与 ⑥，绝不因升级清理未完成事务材料）。
+ *  ⑥ 重启：仅在 ⑤ 全部 8 个分区写入并回读验证一致后解锁，经用户确认执行重启。
  */
 public final class FlashEngine {
 
     public static final String DEFAULT_SHARED_BASE = "/sdcard/AVBRoot";
     public static final String DEFAULT_DOWNLOAD_DIR = "/sdcard/Download";
+
+    public static final String ROLE_KEY_READY = "key_ready";
+    public static final String ROLE_SIGNED_PACKAGE = "signed_package";
 
     public interface UiCallbacks {
         void log(String line);
@@ -232,7 +237,7 @@ public final class FlashEngine {
         if (j != null && j.isIncomplete()) {
             ui.log("✗ 存在未完成的刷写事务，已禁止执行「" + stepLabel + "」，以保护恢复清单与私有镜像！");
             ui.log(j.summaryText());
-            ui.log("  请直接执行「⑤ 刷入」完成续刷并确认 8 个分区全部一致。");
+            ui.log("  请直接执行「⑤ 刷入并验证」完成续刷并确认 8 个分区全部一致。");
             return true;
         }
         return false;
@@ -260,7 +265,7 @@ public final class FlashEngine {
         throw new IllegalArgumentException("未知分区: " + base);
     }
 
-    // ------------------------------------------------------------ 状态计算（仅读私有状态）
+    // ------------------------------------------------------------ 状态计算（区分 v3 与旧版标记）
 
     public UiState computeUiState() {
         UiState st = new UiState();
@@ -271,35 +276,63 @@ public final class FlashEngine {
             st.envWarning = envErr;
         }
 
-        Map<String, String> s1 = store.readMarker("s1_ok");
-        WorkflowState.DeviceIdentity s1Id = WorkflowState.DeviceIdentity.readFrom(s1);
-        if (s1 != null && s1Id != null && envErr == null && live.diffAgainst(s1Id) == null) {
-            String expectedSha = s1.get("raw_sha256");
-            if (expectedSha != null && !expectedSha.isEmpty()
-                    && expectedSha.equals(ops.sha256File(rawFile))) {
-                st.done[0] = true;
-            }
-        } else if (s1 != null && s1Id != null && envErr == null) {
-            st.envWarning = "环境已变化：" + live.diffAgainst(s1Id);
+        WorkflowState.FlashJournal journal = store.readFlashJournal();
+        if (journal != null && journal.isIncomplete()) {
+            st.flashIncomplete = true;
+            st.flashSummary = journal.summaryText();
         }
 
+        Map<String, String> s1 = store.readMarker("s1_ok");
         Map<String, String> s2 = store.readMarker("s2_ok");
-        if (st.done[0] && s2 != null) {
+        Map<String, String> s3 = store.readMarker("s3_ok");
+        Map<String, String> s4 = store.readMarker("s4_ok");
+        Map<String, String> s5 = store.readMarker("s5_ok");
+        WorkflowState.BackupManifest backupManifest = store.readBackupManifest();
+        WorkflowState.SignedManifest manifest = store.readSignedManifest();
+
+        // ① 必须为 v3 且私有备份清单与 raw 摘要一致
+        if (s1 != null && WorkflowState.SCHEMA_VERSION.equals(s1.get("schema_version"))
+                && backupManifest != null && envErr == null) {
+            String diff = live.diffAgainst(backupManifest.identity);
+            if (diff == null) {
+                if (backupManifest.digestSha256().equals(s1.get("backup_manifest_sha256"))
+                        && backupManifest.rawSha256.equals(ops.sha256File(rawFile))) {
+                    st.done[0] = true;
+                }
+            } else {
+                st.envWarning = "环境已变化：" + diff;
+            }
+        } else if (!st.flashIncomplete && envErr == null && hasLegacyMarkers(s1, s2, s3, s4)) {
+            st.envWarning = "检测到旧版本流程记录（v2），请从「① 备份当前分区」重新开始新流程（不会删除已有备份）";
+        }
+
+        // ② 必须为 v3 且私有补丁副本与 ① raw_sha256 对应
+        if (st.done[0] && s2 != null
+                && WorkflowState.SCHEMA_VERSION.equals(s2.get("schema_version"))) {
             String expectedPatchSha = s2.get("patch_sha256");
             String expectedRawSha = s2.get("raw_sha256");
             File privPatch = store.privatePatchedInitBootFile();
             if (expectedPatchSha != null && expectedRawSha != null
-                    && expectedRawSha.equals(s1.get("raw_sha256"))
+                    && expectedRawSha.equals(backupManifest.rawSha256)
                     && expectedPatchSha.equals(WorkflowState.sha256Local(privPatch))) {
                 st.done[1] = true;
             }
         }
 
-        WorkflowState.SignedManifest manifest = store.readSignedManifest();
-        Map<String, String> s3 = store.readMarker("s3_ok");
-        if (st.done[1] && s3 != null && manifest != null
-                && live.diffAgainst(manifest.identity) == null
-                && manifest.keyFpSha256.equals(s3.get("fp_sha256"))) {
+        // ③ 必须为 v3 且 role=key_ready（与旧版 s3_ok="已签名" 严格区分）
+        if (st.done[1] && s3 != null
+                && WorkflowState.SCHEMA_VERSION.equals(s3.get("schema_version"))
+                && ROLE_KEY_READY.equals(s3.get("role"))) {
+            WorkflowState.DeviceIdentity s3Id = WorkflowState.DeviceIdentity.readFrom(s3);
+            String fp = s3.get("fp_sha256");
+            if (s3Id != null && live.diffAgainst(s3Id) == null
+                    && WorkflowState.isHex(fp, 64)) {
+                st.done[2] = true;
+            }
+        }
+
+        // ④ 必须为 v3 且 role=signed_package，并与本次私有 SignedManifest 强绑定
+        if (st.done[2] && isValidV3Step4Marker(s4, manifest, live, s3.get("fp_sha256"))) {
             boolean allStaged = true;
             for (int i = 0; i < WorkflowState.PART.length; i++) {
                 String p = WorkflowState.PART[i];
@@ -310,35 +343,18 @@ public final class FlashEngine {
                     break;
                 }
             }
-            st.done[2] = allStaged;
+            st.done[3] = allStaged;
         }
 
-        Map<String, String> s4 = store.readMarker("s4_ok");
-        if (st.done[2] && s4 != null && manifest != null) {
-            String dir = s4.get("dir");
-            String fp = s4.get("key_fp_sha256");
-            String slot = s4.get("slot");
-            if (dir != null && !dir.isEmpty()
-                    && manifest.keyFpSha256.equals(fp)
-                    && manifest.identity.slot.equals(slot)
-                    && isAllowedBackupDir(dir)
-                    && ops.isDir(dir)) {
-                st.done[3] = true;
-            }
-        }
-
-        WorkflowState.FlashJournal journal = store.readFlashJournal();
-        if (journal != null && journal.isIncomplete()) {
-            st.flashIncomplete = true;
-            st.flashSummary = journal.summaryText();
-        }
-
-        Map<String, String> s5 = store.readMarker("s5_ok");
-        if (!st.flashIncomplete && st.done[3] && s5 != null && manifest != null
+        // ⑤ 全部写入并验证一致（同时兼容旧版 v2 中断事务恢复完成后解锁 ⑥）
+        if (!st.flashIncomplete && s5 != null && manifest != null
+                && envErr == null && live.diffAgainst(manifest.identity) == null
                 && journal != null && journal.isCompleteAndVerified()
                 && journal.matchesManifest(manifest)
                 && manifest.identity.slot.equals(s5.get("slot"))
-                && manifest.keyFpSha256.equals(s5.get("key_fp_sha256"))) {
+                && manifest.keyFpSha256.equals(s5.get("key_fp_sha256"))
+                && manifest.time.equals(s5.get("manifest_time"))
+                && (st.done[3] || "true".equals(s5.get("recovered_legacy")))) {
             st.done[4] = true;
         }
 
@@ -351,7 +367,7 @@ public final class FlashEngine {
         if (st.operationRunning) {
             for (int i = 0; i < 6; i++) st.enabled[i] = false;
         } else if (st.flashIncomplete) {
-            // 存在未完成刷写时，严格拦截 ①~④ 与 ⑥，保留原清单与私有镜像，仅允许 ⑤ 恢复续刷
+            // 存在未完成刷写时（含从旧版升级），严格拦截 ①~④ 与 ⑥，仅允许 ⑤ 恢复续刷
             st.enabled[0] = false;
             st.enabled[1] = false;
             st.enabled[2] = false;
@@ -369,18 +385,46 @@ public final class FlashEngine {
         return st;
     }
 
+    private static boolean hasLegacyMarkers(Map<String, String> s1, Map<String, String> s2,
+                                            Map<String, String> s3, Map<String, String> s4) {
+        return isLegacy(s1) || isLegacy(s2) || isLegacy(s3) || isLegacy(s4);
+    }
+
+    private static boolean isLegacy(Map<String, String> m) {
+        return m != null && !WorkflowState.SCHEMA_VERSION.equals(m.get("schema_version"));
+    }
+
+    private boolean isValidV3Step4Marker(Map<String, String> s4,
+                                         WorkflowState.SignedManifest manifest,
+                                         WorkflowState.DeviceIdentity live,
+                                         String expectedKeyFp) {
+        if (s4 == null || manifest == null || manifest.version != 3) return false;
+        if (!WorkflowState.SCHEMA_VERSION.equals(s4.get("schema_version"))) return false;
+        if (!ROLE_SIGNED_PACKAGE.equals(s4.get("role"))) return false;
+        WorkflowState.DeviceIdentity s4Id = WorkflowState.DeviceIdentity.readFrom(s4);
+        if (s4Id == null || live.diffAgainst(s4Id) != null) return false;
+        if (live.diffAgainst(manifest.identity) != null) return false;
+        if (expectedKeyFp != null && !expectedKeyFp.equals(manifest.keyFpSha256)) return false;
+        if (!manifest.keyFpSha256.equals(s4.get("key_fp_sha256"))) return false;
+        if (!manifest.identity.slot.equals(s4.get("slot"))) return false;
+        if (!manifest.time.equals(s4.get("manifest_time"))) return false;
+        if (!manifest.digestSha256().equals(s4.get("manifest_sha256"))) return false;
+        String dir = s4.get("dir");
+        return isAllowedBackupDir(dir) && ops.isDir(dir);
+    }
+
     public boolean canReboot() {
         UiState st = computeUiState();
         return st.done[4] && !st.flashIncomplete && !st.operationRunning;
     }
 
-    // ------------------------------------------------------------ ① 备份原厂镜像
+    // ------------------------------------------------------------ ① 备份当前分区
 
     public boolean runStepBackup() throws Exception {
-        ActiveRun run = tryAcquireOperation("① 备份原厂镜像");
+        ActiveRun run = tryAcquireOperation("① 备份当前分区");
         if (run == null) return false;
         try {
-            if (rejectIfFlashIncomplete("① 备份原厂镜像")) return false;
+            if (rejectIfFlashIncomplete("① 备份当前分区")) return false;
             return runStepBackupLocked();
         } finally {
             releaseOperation(run);
@@ -389,7 +433,7 @@ public final class FlashEngine {
 
     private boolean runStepBackupLocked() throws Exception {
         clearAbort();
-        if (!ui.confirmCountdown("① 备份原厂镜像 · 这一步会做什么", buildBackupText(), "开始备份")) {
+        if (!ui.confirmCountdown("① 备份当前分区 · 这一步会做什么", buildBackupText(), "开始备份")) {
             ui.log("已取消，未做任何改动");
             return false;
         }
@@ -400,21 +444,17 @@ public final class FlashEngine {
         store.ensureDirs();
         store.clearMarkersFrom(1);
 
-        ui.log("========== ① 备份原厂镜像 ==========");
+        ui.log("========== ① 备份当前分区 ==========");
         String dir = sharedBase + "/backup_"
                 + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
         if (!ops.mkdirs(dir)) {
-            ui.log("✗ 无法创建备份目录: " + dir);
+            ui.log("✗ 无法创建当前分区备份目录: " + dir);
             return false;
         }
-        ui.log("备份目录: " + dir);
+        ui.log("当前分区备份目录: " + dir);
 
-        StringBuilder manifest = new StringBuilder();
-        manifest.append("# 原厂镜像备份\n");
-        manifest.append("# 时间: ").append(now()).append('\n');
-        manifest.append("# 设备: ").append(live.summary()).append('\n');
-        manifest.append("# 指纹: ").append(live.fingerprint).append('\n');
-        manifest.append("# <partition> <file> <size> <md5> <sha256>\n");
+        Map<String, WorkflowState.PartEntry> entries =
+                new LinkedHashMap<String, WorkflowState.PartEntry>();
 
         for (int i = 0; i < WorkflowState.PART.length; i++) {
             if (abort) {
@@ -443,18 +483,9 @@ public final class FlashEngine {
                 ui.log("✗ 备份校验失败: " + p);
                 return false;
             }
-            manifest.append(p).append(' ').append(p).append(".img ")
-                    .append(size).append(' ').append(md5).append(' ').append(sha).append('\n');
+            entries.put(p, new WorkflowState.PartEntry(p, size, sha, md5));
             ui.log("  ✓ " + p + "  sha256=" + sha.substring(0, 16) + "…");
         }
-
-        String manifestPath = dir + "/manifest.txt";
-        if (!writeSharedTextVerified(manifestPath, manifest.toString())) {
-            ui.log("✗ 写入或回读校验原厂 manifest.txt 失败: " + manifestPath);
-            return false;
-        }
-        ui.log("✓ 备份完成：" + dir + "（含已校验 manifest.txt）");
-        ui.log("⚠ 这个目录要复制到手机之外（清 data 会删掉它）");
 
         if (!exportInitBootRaw(live)) return false;
 
@@ -465,16 +496,32 @@ public final class FlashEngine {
             return false;
         }
 
+        String ts = now();
+        WorkflowState.BackupManifest backupManifest = new WorkflowState.BackupManifest(
+                live, dir, rawSha, rawSize, ts, entries);
+
+        String manifestPath = dir + "/manifest.txt";
+        if (!writeSharedTextVerified(manifestPath, backupManifest.formatHumanManifest())) {
+            ui.log("✗ 写入或回读校验当前分区备份 manifest.txt 失败: " + manifestPath);
+            return false;
+        }
+
+        store.writeBackupManifest(backupManifest);
+
         Map<String, String> m = new LinkedHashMap<String, String>();
+        m.put("schema_version", WorkflowState.SCHEMA_VERSION);
         live.writeTo(m);
         m.put("raw_sha256", rawSha);
         m.put("raw_size", Long.toString(rawSize));
         m.put("backup_dir", dir);
-        m.put("time", now());
+        m.put("backup_manifest_sha256", backupManifest.digestSha256());
+        m.put("time", ts);
         store.writeMarker("s1_ok", m);
 
+        ui.log("✓ 当前分区备份完成：" + dir + "（私有备份清单与 manifest.txt 已核验）");
+        ui.log("⚠ 请把该备份目录复制到手机之外（清 data 会删掉手机内文件）");
         ui.log("");
-        ui.log("✓ ① 完成 —— 可以点「② 检查修补后的 init_boot」");
+        ui.log("✓ ① 完成 —— 可以点「② 验收修补后的 init_boot」");
         return true;
     }
 
@@ -569,17 +616,17 @@ public final class FlashEngine {
         ui.log("2. 点「安装」→「选择文件」→ 选 " + rawFile);
         ui.log("3. 如果让你选 KMI / 内核版本，必须选：android13-5.15");
         ui.log("4. 生成补丁后，把它放到：" + patchFile);
-        ui.log("5. 回来点「② 检查修补后的 init_boot」");
+        ui.log("5. 回来点「② 验收修补后的 init_boot」");
         return true;
     }
 
-    // ------------------------------------------------------------ ② 检查补丁
+    // ------------------------------------------------------------ ② 验收修补后的 init_boot
 
     public boolean runStepCheckPatch() throws Exception {
-        ActiveRun run = tryAcquireOperation("② 检查修补后的 init_boot");
+        ActiveRun run = tryAcquireOperation("② 验收修补后的 init_boot");
         if (run == null) return false;
         try {
-            if (rejectIfFlashIncomplete("② 检查修补后的 init_boot")) return false;
+            if (rejectIfFlashIncomplete("② 验收修补后的 init_boot")) return false;
             return runStepCheckPatchLocked();
         } finally {
             releaseOperation(run);
@@ -588,39 +635,43 @@ public final class FlashEngine {
 
     private boolean runStepCheckPatchLocked() throws Exception {
         clearAbort();
-        WorkflowState.DeviceIdentity live = verifyLiveMatchesStep1();
-        if (live == null) return false;
-        Map<String, String> s1 = store.readMarker("s1_ok");
+        WorkflowState.BackupManifest bm = verifyLiveAndStep1BackupManifest();
+        if (bm == null) return false;
 
         store.clearMarkersFrom(2);
-        if (!findAndStagePatch(s1)) return false;
+        if (!importAndValidatePatch(bm)) return false;
 
         File privPatch = store.privatePatchedInitBootFile();
+        String patchSha = WorkflowState.sha256Local(privPatch);
         Map<String, String> m = new LinkedHashMap<String, String>();
-        live.writeTo(m);
-        m.put("patch_sha256", WorkflowState.sha256Local(privPatch));
+        m.put("schema_version", WorkflowState.SCHEMA_VERSION);
+        bm.identity.writeTo(m);
+        m.put("raw_sha256", bm.rawSha256);
+        m.put("raw_size", Long.toString(bm.rawSize));
+        m.put("patch_sha256", patchSha);
         m.put("patch_size", Long.toString(privPatch.length()));
-        m.put("raw_sha256", s1.get("raw_sha256"));
         m.put("time", now());
         store.writeMarker("s2_ok", m);
 
+        ui.log("✓ 私有补丁副本已锁定: sha256=" + patchSha.substring(0, 16) + "…");
         ui.log("");
-        ui.log("✓ ② 完成 —— 可以点「③ 生成签名文件」");
+        ui.log("✓ ② 完成 —— 可以点「③ 准备签名密钥」");
         return true;
     }
 
-    private boolean findAndStagePatch(Map<String, String> s1) throws Exception {
-        ui.log("========== ② 检查修补后的 init_boot ==========");
+    /** 仅 ② 负责从共享目录或下载目录导入补丁，并保存至私有副本验收 */
+    private boolean importAndValidatePatch(WorkflowState.BackupManifest bm) throws Exception {
+        ui.log("========== ② 验收修补后的 init_boot ==========");
         ui.log("指定位置: " + patchFile);
 
         long rawLen = ops.fileSize(rawFile);
-        if (rawLen <= 0) {
-            ui.log("✗ 找不到 " + rawFile + "，请先执行「① 备份原厂镜像」");
+        if (rawLen <= 0 || rawLen != bm.rawSize) {
+            ui.log("✗ 找不到有效的 " + rawFile + "，请先执行「① 备份当前分区」");
             return false;
         }
         String rawSha = ops.sha256File(rawFile);
-        if (rawSha.isEmpty() || !rawSha.equals(s1.get("raw_sha256"))) {
-            ui.log("✗ init_boot_raw.img 与 ① 备份记录的 SHA-256 不一致，请重跑 ①");
+        if (rawSha.isEmpty() || !rawSha.equals(bm.rawSha256)) {
+            ui.log("✗ init_boot_raw.img 与 ① 记录的 SHA-256 不一致，请重跑 ①");
             return false;
         }
 
@@ -669,7 +720,6 @@ public final class FlashEngine {
             ui.log("✓ 使用指定位置的文件: " + patchFile + "  (" + len + " B)");
         }
 
-        // 先复制到应用私有工作目录，再全部基于私有副本校验与签名（防止共享目录 TOCTOU）
         store.ensureDirs();
         File privPatch = store.privatePatchedInitBootFile();
         DeviceOps.OpResult copyRes = ops.copySharedToPrivate(patchFile, privPatch);
@@ -677,9 +727,16 @@ public final class FlashEngine {
             ui.log("✗ 复制补丁到私有目录失败: " + copyRes.message);
             return false;
         }
-        len = privPatch.length();
+        return validatePrivatePatchFile(privPatch, bm.rawSize, bm.rawSha256);
+    }
 
-        ui.log("— 校验 —");
+    private boolean validatePrivatePatchFile(File privPatch, long rawLen, String rawSha) throws Exception {
+        ui.log("— 补丁校验 —");
+        if (!privPatch.isFile()) {
+            ui.log("✗ 私有补丁副本不存在");
+            return false;
+        }
+        long len = privPatch.length();
         if (len < 1048576L) {
             ui.log("✗ 文件太小（" + len + " B），不像是 init_boot 补丁");
             return false;
@@ -712,282 +769,69 @@ public final class FlashEngine {
         return true;
     }
 
-    // ------------------------------------------------------------ ③ 生成签名文件
+    // ------------------------------------------------------------ ③ 准备签名密钥
 
-    public boolean runStepSign() throws Exception {
-        ActiveRun run = tryAcquireOperation("③ 生成签名文件");
+    /**
+     * ③ 仅负责加载已有或显式生成新密钥、验证密钥对并记录完整公钥指纹。
+     * 严禁在 ③ 重导补丁、读取块分区或生成签名镜像。
+     */
+    public boolean runStepPrepareKey() throws Exception {
+        ActiveRun run = tryAcquireOperation("③ 准备签名密钥");
         if (run == null) return false;
         try {
-            if (rejectIfFlashIncomplete("③ 生成签名文件")) return false;
-            return runStepSignLocked();
+            if (rejectIfFlashIncomplete("③ 准备签名密钥")) return false;
+            return runStepPrepareKeyLocked();
         } finally {
             releaseOperation(run);
         }
     }
 
-    private boolean runStepSignLocked() throws Exception {
+    private boolean runStepPrepareKeyLocked() throws Exception {
         clearAbort();
         if (!ops.isRoot()) {
             ui.log("✗ 没有 root 权限");
             return false;
         }
-        WorkflowState.DeviceIdentity live = verifyLiveMatchesStep1();
-        if (live == null) return false;
-        Map<String, String> s1 = store.readMarker("s1_ok");
+        WorkflowState.BackupManifest bm = verifyLiveAndStep1BackupManifest();
+        if (bm == null) return false;
 
-        if (!findAndStagePatch(s1)) return false;
+        Map<String, String> s2 = verifyStep2MarkerAndPrivatePatch(bm);
+        if (s2 == null) return false;
 
-        AvbKey key = loadOrGenerateKeyForSign();
-        if (key == null) return false;
-
-        byte[] pkmd = key.pkmd();
-        String keyFpSha256 = WorkflowState.sha256Hex(pkmd);
-        String keyFpShort = keyFpSha256.substring(0, 12);
-
+        // 清理 ③~⑤ 旧状态与任何遗留签名包，确保 ③ 完成后尚无可刷写包
         store.ensureDirs();
         store.clearMarkersFrom(3);
 
-        ui.log("========== ③ 生成签名文件 (slot=" + live.slot + ") ==========");
-        if (!ops.mkdirs(signedDir)) {
-            ui.log("✗ 无法创建签名输出目录: " + signedDir);
+        AvbKey key = loadOrGenerateKeyForStep3();
+        if (key == null) return false;
+
+        byte[] pkmd = key.pkmd();
+        if (!verifyKeyPairSelfTest(key, pkmd)) {
+            ui.log("✗ 密钥对自检失败，已中止");
             return false;
         }
 
-        // 统计总大小并校验剩余空间（私有副本 + 共享副本）
-        long totalBytes = 0;
-        for (int i = 0; i < WorkflowState.PART.length; i++) {
-            long sz = ops.deviceSize(resolveDeviceNode(WorkflowState.PART[i], live.slot));
-            if (sz <= 0) {
-                ui.log("✗ 无法读取分区大小: " + WorkflowState.PART[i]);
-                return false;
-            }
-            totalBytes += sz;
-        }
-        long freeKb = ops.freeSpaceKb(sharedBase);
-        if (freeKb > 0) {
-            long freeMb = freeKb / 1024L;
-            long needMb = (totalBytes * 2L) / 1048576L + 64L;
-            ui.log("剩余空间约 " + freeMb + " MB，签名暂存约需 " + needMb + " MB");
-            if (freeMb < needMb) {
-                ui.log("✗ 空间不足，请清理后重试");
-                return false;
-            }
-        }
-
-        // 1) vbmeta & vbmeta_system（整块读入重签）
-        String[] smallVb = {"vbmeta", "vbmeta_system"};
-        for (int i = 0; i < smallVb.length; i++) {
-            if (abort) {
-                ui.log("✗ 已停止");
-                return false;
-            }
-            String n = smallVb[i];
-            String dev = resolveDeviceNode(n, live.slot);
-            long size = ops.deviceSize(dev);
-            if (size <= 0 || (size % 4096L) != 0) {
-                ui.log("✗ 分区大小异常: " + n + " (" + size + ")");
-                return false;
-            }
-            byte[] img = ops.readBlocks(dev, 0, (int) (size / 4096L));
-            if (img == null || img.length < size) {
-                ui.log("✗ 读取失败: " + n);
-                return false;
-            }
-            img = Arrays.copyOf(img, (int) size);
-            byte[] out = Avb.resign(img, key, null, n);
-            Avb.verify(out, pkmd, n);
-            WorkflowState.writeBytesAtomic(store.stagedImageFile(n), out);
-            ui.log("✓ " + n + " 已重签（" + out.length + " B）");
-        }
-
-        // 2) boot / vendor_boot / dtbo / recovery（导出到私有副本，原地改写 vbmeta 块）
-        String[] big = {"boot", "vendor_boot", "dtbo", "recovery"};
-        for (int i = 0; i < big.length; i++) {
-            if (abort) {
-                ui.log("✗ 已停止");
-                return false;
-            }
-            String n = big[i];
-            String dev = resolveDeviceNode(n, live.slot);
-            long size = ops.deviceSize(dev);
-            File staged = store.stagedImageFile(n);
-            ui.log("  处理 " + n + " (" + (size / 1048576) + " MB) ← " + dev);
-            // 由应用进程先创建文件，确保 root dd 写入后仍归属应用 UID 可读写
-            new FileOutputStream(staged).close();
-            DeviceOps.OpResult dr = ops.dumpDeviceToFile(dev, staged.getAbsolutePath());
-            if (!dr.ok || staged.length() != size) {
-                ui.log("✗ 复制失败: " + n + " " + dr.message);
-                return false;
-            }
-            byte[] last = readSlice(staged, size - 4096L, 4096);
-            long[] f = Avb.footer(last);
-            if (f == null) {
-                ui.log("✗ " + n + " 没有 footer");
-                return false;
-            }
-            long voff = f[0], vsize = f[1];
-            if (voff <= 0 || vsize <= 0 || voff + vsize > size - Avb.FOOTER_SIZE) {
-                ui.log("✗ " + n + " footer 偏移异常");
-                return false;
-            }
-            byte[] blob = readSlice(staged, voff, (int) vsize);
-            byte[] newBlob = Avb.resignBlob(blob, key);
-            Avb.verifyBlobSignature(newBlob, pkmd);
-            writeSlice(staged, voff, newBlob);
-            ui.log("✓ " + n + " 已重签（vbmeta@0x" + Long.toHexString(voff) + "）");
-        }
-
-        // 3) init_boot（使用私有目录中的修补镜像重签）
-        {
-            if (abort) {
-                ui.log("✗ 已停止");
-                return false;
-            }
-            String dev = resolveDeviceNode("init_boot", live.slot);
-            long size = ops.deviceSize(dev);
-            byte[] last = ops.readBlocks(dev, (size - 4096L) / 4096L, 1);
-            if (last == null || last.length < 4096) {
-                ui.log("✗ 读取 init_boot footer 失败");
-                return false;
-            }
-            long[] f = Avb.footer(last);
-            if (f == null) {
-                ui.log("✗ init_boot 没有 footer");
-                return false;
-            }
-            long voff = f[0], vsize = f[1], contentSize = f[2];
-            if (voff <= 0 || (voff % 4096L) != 0 || vsize <= 0 || contentSize <= 0
-                    || voff + vsize > size - Avb.FOOTER_SIZE) {
-                ui.log("✗ init_boot footer 参数异常");
-                return false;
-            }
-            int vBlocks = (int) ((vsize + 4095L) / 4096L);
-            byte[] blk = ops.readBlocks(dev, voff / 4096L, vBlocks);
-            if (blk == null || blk.length < vsize) {
-                ui.log("✗ 读取 init_boot vbmeta 失败");
-                return false;
-            }
-            byte[] blob = Arrays.copyOf(blk, (int) vsize);
-            byte[] oldContent = ops.readBlocks(dev, 0, (int) ((contentSize + 4095L) / 4096L));
-            if (oldContent == null || oldContent.length < contentSize) {
-                ui.log("✗ 读取 init_boot 内容失败");
-                return false;
-            }
-            oldContent = Arrays.copyOf(oldContent, (int) contentSize);
-
-            byte[] stock = new byte[(int) size];
-            System.arraycopy(oldContent, 0, stock, 0, oldContent.length);
-            System.arraycopy(blob, 0, stock, (int) voff, blob.length);
-            int fo = stock.length - 64;
-            stock[fo] = 'A';
-            stock[fo + 1] = 'V';
-            stock[fo + 2] = 'B';
-            stock[fo + 3] = 'f';
-            Avb.writeU32(stock, fo + 4, 1);
-            Avb.writeU32(stock, fo + 8, 0);
-            Avb.writeU64(stock, fo + 12, contentSize);
-            Avb.writeU64(stock, fo + 20, voff);
-            Avb.writeU64(stock, fo + 28, vsize);
-
-            byte[] patched = WorkflowState.readBytes(store.privatePatchedInitBootFile());
-            if (patched == null || patched.length == 0) {
-                ui.log("✗ 读不到私有补丁文件，请重新执行 ②");
-                return false;
-            }
-            ui.log("  补丁 raw " + patched.length + " B → 重签…");
-            byte[] out = Avb.resign(stock, key, patched, "init_boot");
-            Avb.verify(out, pkmd, "init_boot");
-            WorkflowState.writeBytesAtomic(store.stagedImageFile("init_boot"), out);
-            ui.log("✓ init_boot 已重签（新内容 " + patched.length + " B）");
-        }
-
-        // 4) devinfo
-        {
-            if (abort) {
-                ui.log("✗ 已停止");
-                return false;
-            }
-            String devNode = resolveDeviceNode("devinfo", live.slot);
-            long devinfoSize = ops.deviceSize(devNode);
-            if (devinfoSize < 4096 || devinfoSize > 65536 || (devinfoSize % 4096L) != 0) {
-                ui.log("✗ devinfo 分区大小异常: " + devinfoSize);
-                return false;
-            }
-            byte[] dev = ops.readBlocks(devNode, 0, (int) (devinfoSize / 4096L));
-            if (dev == null || dev.length < devinfoSize) {
-                ui.log("✗ 读不到 devinfo");
-                return false;
-            }
-            dev = Arrays.copyOf(dev, (int) devinfoSize);
-            dev[0x0D] = 0;
-            dev[0x0E] = 0;
-            Avb.writeU32(dev, 0x94, pkmd.length);
-            System.arraycopy(pkmd, 0, dev, 0x98, pkmd.length);
-            WorkflowState.writeBytesAtomic(store.stagedImageFile("devinfo"), dev);
-            ui.log("✓ devinfo 已写入公钥（is_unlocked=0）");
-        }
-
-        // 5) 对全部 8 个私有副本做终验、计算 SHA-256/MD5、生成私有清单并同步输出到共享 signed/
-        Map<String, WorkflowState.PartEntry> entries =
-                new LinkedHashMap<String, WorkflowState.PartEntry>();
-        for (int i = 0; i < WorkflowState.PART.length; i++) {
-            String p = WorkflowState.PART[i];
-            File staged = store.stagedImageFile(p);
-            long expectedSize = ops.deviceSize(resolveDeviceNode(p, live.slot));
-            if (!staged.isFile() || staged.length() != expectedSize) {
-                ui.log("✗ 私有镜像大小不符: " + p);
-                return false;
-            }
-            String keyErr = verifyStagedImageMatchesKey(p, staged, pkmd);
-            if (keyErr != null) {
-                ui.log("✗ 私有镜像密钥自检失败(" + p + "): " + keyErr);
-                return false;
-            }
-            String sha = WorkflowState.sha256Local(staged);
-            String md5 = WorkflowState.md5Local(staged);
-            if (sha.isEmpty() || md5.isEmpty()) {
-                ui.log("✗ 计算私有镜像摘要失败: " + p);
-                return false;
-            }
-            entries.put(p, new WorkflowState.PartEntry(p, staged.length(), sha, md5));
-
-            // 同步导出到 /sdcard/AVBRoot/signed/<p>.img 便于用户手动备份查看
-            String sharedDst = signedDir + "/" + p + ".img";
-            DeviceOps.OpResult cp = ops.copyPrivateToShared(staged, sharedDst);
-            if (!cp.ok || ops.fileSize(sharedDst) != staged.length()) {
-                ui.log("✗ 导出到共享 signed/ 失败: " + p + " " + cp.message);
-                return false;
-            }
-            ui.log("  " + p + "  sha256=" + sha.substring(0, 16) + "…");
-        }
-
-        String ts = now();
-        WorkflowState.SignedManifest manifest = new WorkflowState.SignedManifest(
-                live, keyFpSha256, keyFpShort, ts, entries);
-        store.writeSignedManifest(manifest);
-
-        String sharedManifestPath = signedDir + "/manifest.txt";
-        if (!writeSharedTextVerified(sharedManifestPath, manifest.formatHumanManifest())) {
-            ui.log("✗ 写入或回读校验 signed/manifest.txt 失败");
-            return false;
-        }
+        String fpSha256 = WorkflowState.sha256Hex(pkmd);
+        String fpShort = fpSha256.substring(0, 12);
 
         Map<String, String> m = new LinkedHashMap<String, String>();
-        live.writeTo(m);
-        m.put("fp_sha256", keyFpSha256);
-        m.put("fp_short", keyFpShort);
-        m.put("time", ts);
+        m.put("schema_version", WorkflowState.SCHEMA_VERSION);
+        m.put("role", ROLE_KEY_READY);
+        bm.identity.writeTo(m);
+        m.put("fp_sha256", fpSha256);
+        m.put("fp_short", fpShort);
+        m.put("time", now());
         store.writeMarker("s3_ok", m);
 
-        remindBackupKeys(keyFpShort);
-        ui.log("✓ 签名完成（私有校验清单已保存，共享输出：" + signedDir + "）");
-        ui.log("✓ ③ 完成 —— 可以点「④ 全签名备份镜像」");
+        remindBackupKeys(fpShort, fpSha256);
+        ui.log("✓ 密钥就绪并已通过签名/验签自检（指纹 " + fpShort + "）");
+        ui.log("⚠ 此时尚未生成刷写包；请先将私钥备份到手机之外，再执行「④ 签名备份镜像并生成刷写包」");
         return true;
     }
 
     /** 仅允许在 ③ 调用：存在有效 PEM 则复用，不存在则显式生成新密钥；PEM 损坏则中止 */
-    private AvbKey loadOrGenerateKeyForSign() throws Exception {
-        ui.log("========== 密钥（③ 签名阶段）==========");
+    private AvbKey loadOrGenerateKeyForStep3() throws Exception {
+        ui.log("========== ③ 准备签名密钥 ==========");
         if (!ops.mkdirs(keysDir)) {
             ui.log("✗ 无法创建密钥目录: " + keysDir);
             return null;
@@ -1015,7 +859,14 @@ public final class FlashEngine {
                 ui.log("✗ 保存新私钥失败: " + pemPath);
                 return null;
             }
-            ui.log("✓ 新密钥已保存并回读校验通过: " + pemPath);
+            // 重新加载核对持久化后的 PEM 与内存密钥完全一致
+            String reloaded = ops.readSharedText(pemPath);
+            if (reloaded == null || !Arrays.equals(
+                    AvbKey.fromPkcs8(pemDecode(reloaded)).pkmd(), key.pkmd())) {
+                ui.log("✗ 新密钥回读重加载核对失败");
+                return null;
+            }
+            ui.log("✓ 新密钥已保存并回读核对通过: " + pemPath);
         }
 
         byte[] pkmd = key.pkmd();
@@ -1029,22 +880,33 @@ public final class FlashEngine {
             ui.log("✗ 保存 key_info.txt 失败");
             return null;
         }
-        ui.log("密钥指纹: " + fpShort + " (" + fpSha.substring(0, 24) + "…)");
+        ui.log("公钥指纹(SHA-256): " + fpSha);
         return key;
+    }
+
+    private static boolean verifyKeyPairSelfTest(AvbKey key, byte[] pkmd) {
+        try {
+            if (key.bits() != AvbKey.BITS || pkmd.length != AvbKey.PKMD_SIZE) return false;
+            byte[] probe = Avb.sha256("avb-keypair-self-check-v3".getBytes(StandardCharsets.UTF_8));
+            byte[] sig = key.sign(probe);
+            return AvbKey.verify(pkmd, probe, sig);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**
      * 供 ④ 和 ⑤ 调用的严格密钥加载：绝不自动生成新密钥！
-     * 必须存在有效 PEM，推导出的公钥必须与私有 SignedManifest（及 s3_ok）一致。
+     * 必须存在有效 PEM，通过密钥对自检，且推导出的公钥 SHA-256 必须等于预期指纹。
      */
-    private AvbKey loadAndVerifyExistingKey(WorkflowState.SignedManifest manifest) throws Exception {
+    private AvbKey loadAndVerifyExistingKey(String expectedFpSha256, String expectedFpLabel) throws Exception {
         ui.log("========== 核对已有私钥 ==========");
         String pemPath = keysDir + "/avb_private.pem";
         String pem = ops.readSharedText(pemPath);
         if (pem == null || !pem.contains("PRIVATE KEY")) {
             ui.log("✗ 缺少私钥文件: " + pemPath);
             ui.log("  为防止生成不配套的新密钥，④/⑤ 不允许自动生成密钥。");
-            ui.log("  请放回原私钥，或重新执行「③ 生成签名文件」。");
+            ui.log("  请放回原私钥，或重新执行「③ 准备签名密钥」。");
             return null;
         }
         AvbKey key;
@@ -1055,33 +917,31 @@ public final class FlashEngine {
             return null;
         }
         byte[] pkmd = key.pkmd();
+        if (!verifyKeyPairSelfTest(key, pkmd)) {
+            ui.log("✗ 私钥/公钥对自检失败");
+            return null;
+        }
         String actualFp = WorkflowState.sha256Hex(pkmd);
-        if (!actualFp.equals(manifest.keyFpSha256)) {
-            ui.log("✗ 私钥与签名清单不配套！");
+        if (!actualFp.equals(expectedFpSha256)) {
+            ui.log("✗ 私钥与" + expectedFpLabel + "记录的公钥指纹不配套！");
             ui.log("  当前私钥推导公钥 SHA-256: " + actualFp);
-            ui.log("  签名清单记录公钥 SHA-256: " + manifest.keyFpSha256);
+            ui.log("  预期记录公钥 SHA-256:     " + expectedFpSha256);
             return null;
         }
-        Map<String, String> s3 = store.readMarker("s3_ok");
-        if (s3 != null && s3.get("fp_sha256") != null
-                && !actualFp.equals(s3.get("fp_sha256"))) {
-            ui.log("✗ 私钥与步骤 ③ 记录的公钥指纹不一致！");
-            return null;
-        }
-        ui.log("✓ 私钥推导公钥与签名清单一致（指纹 " + manifest.keyFpShort + "）");
+        ui.log("✓ 私钥推导公钥与" + expectedFpLabel + "一致（指纹 " + actualFp.substring(0, 12) + "）");
         return key;
     }
 
-    // ------------------------------------------------------------ ④ 全签名备份镜像
+    // ------------------------------------------------------------ ④ 签名备份镜像并生成刷写包
 
     public static final String BACKUP_README =
-            "这是一份 AVB 全签名备份（PD2338 一键 Root）\n"
+            "这是一份 AVB 完整签名刷写包备份（PD2338 一键 Root）\n"
                     + "\n"
                     + "内容：\n"
                     + "  keys/                    私钥 + AVB 公钥 + 指纹信息\n"
-                    + "  *.img                    8 个已签名镜像\n"
-                    + "  manifest.txt             各镜像 MD5 / SHA-256 与槽位信息\n"
-                    + "  init_boot_patched.img    KernelSU 修补后的 init_boot（如果有）\n"
+                    + "  *.img                    7 个已签名 AVB 镜像 + 配套 devinfo.img\n"
+                    + "  manifest.txt             各镜像大小 / MD5 / SHA-256 与槽位信息\n"
+                    + "  init_boot_patched.img    KernelSU 修补后的 init_boot 私有验收副本\n"
                     + "\n"
                     + "用途：\n"
                     + "  1) 以后用同一把 key 重新刷入，不需要重新签名\n"
@@ -1092,201 +952,379 @@ public final class FlashEngine {
                     + "   电脑 / 移动硬盘 / U 盘 / 网盘 / 另一台手机\n"
                     + "   刷入后重启要清 data，手机内的内容会被全部删除。\n";
 
-    public boolean runStepBackupSigned() throws Exception {
-        ActiveRun run = tryAcquireOperation("④ 全签名备份镜像");
+    /**
+     * ④ 使用 ① 已备份的 8 份镜像、② 已验收的私有补丁和 ③ 准备好的密钥生成完整刷写包。
+     * 严禁读取任何手机块分区；保留 ① 的备份目录原样；仅整套验证通过后提交 ④ 完成状态。
+     */
+    public boolean runStepBuildSignedPackage() throws Exception {
+        ActiveRun run = tryAcquireOperation("④ 签名备份镜像并生成刷写包");
         if (run == null) return false;
         try {
-            if (rejectIfFlashIncomplete("④ 全签名备份镜像")) return false;
-            return runStepBackupSignedLocked();
+            if (rejectIfFlashIncomplete("④ 签名备份镜像并生成刷写包")) return false;
+            return runStepBuildSignedPackageLocked();
         } finally {
             releaseOperation(run);
         }
     }
 
-    private boolean runStepBackupSignedLocked() throws Exception {
+    private boolean runStepBuildSignedPackageLocked() throws Exception {
         clearAbort();
-        ui.log("========== ④ 全签名备份镜像 ==========");
+        ui.log("========== ④ 签名备份镜像并生成刷写包 ==========");
         if (!ops.isRoot()) {
             ui.log("✗ 没有 root 权限");
             return false;
         }
-        WorkflowState.DeviceIdentity live = verifyLiveMatchesStep1();
-        if (live == null) return false;
 
-        WorkflowState.SignedManifest manifest = store.readSignedManifest();
-        if (manifest == null) {
-            ui.log("✗ 缺少私有签名清单，请先执行「③ 生成签名文件」");
-            return false;
-        }
-        String diff = live.diffAgainst(manifest.identity);
-        if (diff != null) {
-            ui.log("✗ 当前设备与签名清单不一致: " + diff);
-            return false;
-        }
-
-        // 严禁在 ④ 生成新密钥：加载已有私钥并校验公钥与清单及 8 个镜像一致
-        AvbKey key = loadAndVerifyExistingKey(manifest);
-        if (key == null) return false;
-        byte[] pkmd = key.pkmd();
-
-        if (!verifyAllStagedImages(manifest, pkmd, false)) {
-            return false;
-        }
-
-        long total = 0;
-        for (int i = 0; i < WorkflowState.PART.length; i++) {
-            total += manifest.parts.get(WorkflowState.PART[i]).size;
-        }
-        File privPatch = store.privatePatchedInitBootFile();
-        long patchedLen = privPatch.isFile() ? privPatch.length() : 0;
-        total += patchedLen;
-
-        long freeKb = ops.freeSpaceKb(sharedBase);
-        if (freeKb > 0) {
-            long freeMb = freeKb / 1024L;
-            long needMb = total / 1048576L + 64L;
-            ui.log("剩余空间约 " + freeMb + " MB，需要约 " + needMb + " MB");
-            if (freeMb < needMb) {
-                ui.log("✗ 空间不足，请清理后重试");
-                return false;
-            }
-        }
-
+        // 先失效旧的 ④/⑤ 完成状态与已暂存刷写包，避免校验失败或中途失败后 ⑤ 误消费旧包/半成品
+        store.ensureDirs();
         store.clearMarkersFrom(4);
 
-        String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-        String dir = backupSignedPrefix + ts;
-        String backupKeysDir = dir + "/keys";
-        if (!ops.mkdirs(dir) || !ops.mkdirs(backupKeysDir)) {
-            ui.log("✗ 无法创建签名备份目录: " + dir);
-            return false;
-        }
-        ui.log("目标目录: " + dir);
+        try {
+            // 1) 核对实时设备身份与 ① 私有备份清单
+            WorkflowState.BackupManifest bm = verifyLiveAndStep1BackupManifest();
+            if (bm == null) return false;
+            WorkflowState.DeviceIdentity live = bm.identity;
 
-        // 从已校验的私有副本复制全部 8 个签名镜像（不信任共享 signed/）
-        for (int i = 0; i < WorkflowState.PART.length; i++) {
-            if (abort) {
-                ui.log("✗ 已停止");
+            // 2) 核对 ② 私有补丁（绝不回退读取共享目录或下载目录）
+            Map<String, String> s2 = verifyStep2MarkerAndPrivatePatch(bm);
+            if (s2 == null) return false;
+
+            // 3) 核对 ③ 密钥就绪标记与已有私钥（绝不自动生成新密钥）
+            Map<String, String> s3 = store.readMarker("s3_ok");
+            if (s3 == null || !WorkflowState.SCHEMA_VERSION.equals(s3.get("schema_version"))
+                    || !ROLE_KEY_READY.equals(s3.get("role"))) {
+                ui.log("✗ 缺少步骤 ③ 的有效密钥准备记录，请先执行「③ 准备签名密钥」");
                 return false;
             }
-            String p = WorkflowState.PART[i];
-            File src = store.stagedImageFile(p);
-            String dst = dir + "/" + p + ".img";
-            ui.log("  备份 " + p + ".img …");
-            DeviceOps.OpResult cp = ops.copyPrivateToShared(src, dst);
-            if (!cp.ok) {
-                ui.log("✗ 复制镜像失败: " + p + " " + cp.message);
+            WorkflowState.DeviceIdentity s3Id = WorkflowState.DeviceIdentity.readFrom(s3);
+            if (s3Id == null || live.diffAgainst(s3Id) != null) {
+                ui.log("✗ 步骤 ③ 记录的设备/槽位与当前不一致，请重新执行 ③");
                 return false;
             }
-        }
-
-        // 复制经过公钥校验的私钥、派生的公钥及信息文件
-        String pemText = ops.readSharedText(keysDir + "/avb_private.pem");
-        if (pemText == null || !writeSharedTextVerified(backupKeysDir + "/avb_private.pem", pemText)) {
-            ui.log("✗ 备份私钥写入或校验失败");
-            return false;
-        }
-        if (!writeSharedBytesVerified(backupKeysDir + "/avb_pkmd.bin", pkmd)) {
-            ui.log("✗ 备份 avb_pkmd.bin 写入或校验失败");
-            return false;
-        }
-        String keyInfo = buildKeyInfoText(manifest.keyFpShort, manifest.keyFpSha256);
-        if (!writeSharedTextVerified(backupKeysDir + "/key_info.txt", keyInfo)) {
-            ui.log("✗ 备份 key_info.txt 写入或校验失败");
-            return false;
-        }
-
-        if (patchedLen > 0) {
-            ui.log("  备份 init_boot_patched.img …");
-            DeviceOps.OpResult cp = ops.copyPrivateToShared(privPatch, dir + "/init_boot_patched.img");
-            if (!cp.ok) {
-                ui.log("✗ 备份 init_boot_patched.img 失败: " + cp.message);
+            String expectedFp = s3.get("fp_sha256");
+            if (!WorkflowState.isHex(expectedFp, 64)) {
+                ui.log("✗ 步骤 ③ 密钥指纹无效");
                 return false;
             }
-        }
+            AvbKey key = loadAndVerifyExistingKey(expectedFp, "步骤 ③");
+            if (key == null) return false;
+            byte[] pkmd = key.pkmd();
 
-        String humanManifest = manifest.formatHumanManifest();
-        if (!writeSharedTextVerified(dir + "/manifest.txt", humanManifest)) {
-            ui.log("✗ 备份 manifest.txt 写入或回读校验失败");
-            return false;
-        }
-        if (!writeSharedTextVerified(dir + "/README.txt", BACKUP_README)) {
-            ui.log("✗ 备份 README.txt 写入或回读校验失败");
-            return false;
-        }
-
-        // 全量回读校验
-        ui.log("— 校验 —");
-        for (int i = 0; i < WorkflowState.PART.length; i++) {
-            String p = WorkflowState.PART[i];
-            String expectedSha = manifest.parts.get(p).sha256;
-            String actualSha = ops.sha256File(dir + "/" + p + ".img");
-            if (!expectedSha.equals(actualSha)) {
-                ui.log("✗ " + p + " 备份回读 SHA-256 不一致");
+            // 4) 核对 ① 备份目录中的全部 8 份备份文件（大小 + SHA-256，绝不读块分区）
+            if (!ops.isDir(bm.backupDir)) {
+                ui.log("✗ 当前分区备份目录不存在: " + bm.backupDir);
                 return false;
             }
-        }
-        String backedPem = ops.readSharedText(backupKeysDir + "/avb_private.pem");
-        if (backedPem == null) {
-            ui.log("✗ 备份私钥无法回读");
-            return false;
-        }
-        AvbKey backedKey = AvbKey.fromPkcs8(pemDecode(backedPem));
-        if (!manifest.keyFpSha256.equals(WorkflowState.sha256Hex(backedKey.pkmd()))) {
-            ui.log("✗ 备份私钥回读推导公钥与清单不一致");
-            return false;
-        }
-        String backedPkmdSha = ops.sha256File(backupKeysDir + "/avb_pkmd.bin");
-        if (!manifest.keyFpSha256.equals(backedPkmdSha)) {
-            ui.log("✗ 备份 avb_pkmd.bin 回读不一致");
-            return false;
-        }
-        String backedManifest = ops.readSharedText(dir + "/manifest.txt");
-        if (!humanManifest.equals(backedManifest)) {
-            ui.log("✗ 备份 manifest.txt 回读内容不一致");
-            return false;
-        }
-        String backedReadme = ops.readSharedText(dir + "/README.txt");
-        if (!BACKUP_README.equals(backedReadme)) {
-            ui.log("✗ 备份 README.txt 回读内容不一致");
-            return false;
-        }
-        if (patchedLen > 0) {
-            String pSha = WorkflowState.sha256Local(privPatch);
-            if (!pSha.equals(ops.sha256File(dir + "/init_boot_patched.img"))) {
-                ui.log("✗ 备份 init_boot_patched.img 回读不一致");
+            long totalBytes = 0;
+            ui.log("— 核对 ① 当前分区备份（8 份镜像）—");
+            for (int i = 0; i < WorkflowState.PART.length; i++) {
+                String p = WorkflowState.PART[i];
+                WorkflowState.PartEntry be = bm.parts.get(p);
+                String srcPath = bm.backupDir + "/" + p + ".img";
+                long sz = ops.fileSize(srcPath);
+                if (sz != be.size) {
+                    ui.log("✗ 备份文件缺失或大小不符: " + srcPath + " (" + sz + " != " + be.size + ")");
+                    return false;
+                }
+                String actualSha = ops.sha256File(srcPath);
+                if (!be.sha256.equals(actualSha)) {
+                    ui.log("✗ 备份文件 SHA-256 与 ① 私有清单不符: " + p);
+                    ui.log("   清单: " + be.sha256);
+                    ui.log("   实际: " + actualSha);
+                    return false;
+                }
+                totalBytes += be.size;
+            }
+            ui.log("✓ ① 的 8 份当前分区备份全部校验通过");
+
+            File privPatch = store.privatePatchedInitBootFile();
+            long patchedLen = privPatch.length();
+            long freeKb = ops.freeSpaceKb(sharedBase);
+            if (freeKb > 0) {
+                long freeMb = freeKb / 1024L;
+                long needMb = (totalBytes * 3L + patchedLen) / 1048576L + 64L;
+                ui.log("剩余空间约 " + freeMb + " MB，生成并导出刷写包约需 " + needMb + " MB");
+                if (freeMb < needMb) {
+                    ui.log("✗ 空间不足，请清理后重试");
+                    return false;
+                }
+            }
+
+            // 5) 基于已校验的备份副本在 staged_building/ 生成全部 8 份产物（① 备份目录原样不动）
+            ui.log("— 基于 ① 备份副本 + ② 私有补丁 + ③ 密钥生成刷写包 —");
+            for (int i = 0; i < WorkflowState.PART.length; i++) {
+                if (abort) {
+                    ui.log("✗ 已停止");
+                    return false;
+                }
+                String p = WorkflowState.PART[i];
+                WorkflowState.PartEntry be = bm.parts.get(p);
+                String srcBackup = bm.backupDir + "/" + p + ".img";
+                File buildOut = store.buildingImageFile(p);
+
+                // 先将 ① 的单份备份复制到私有临时工作文件并二次复核 SHA-256（防共享目录 TOCTOU）
+                File tmpCopy = new File(store.stagedBuildingDir, p + ".src.tmp");
+                try {
+                    DeviceOps.OpResult copyRes = ops.copySharedToPrivate(srcBackup, tmpCopy);
+                    if (!copyRes.ok || !tmpCopy.isFile() || tmpCopy.length() != be.size) {
+                        ui.log("✗ 复制备份副本失败: " + p + " " + copyRes.message);
+                        return false;
+                    }
+                    if (!be.sha256.equals(WorkflowState.sha256Local(tmpCopy))) {
+                        ui.log("✗ 备份副本二次 SHA-256 校验失败（文件在读取过程中被改动）: " + p);
+                        return false;
+                    }
+
+                    if ("vbmeta".equals(p) || "vbmeta_system".equals(p)) {
+                        byte[] img = WorkflowState.readBytes(tmpCopy);
+                        if (img == null) {
+                            ui.log("✗ 读取备份副本失败: " + p);
+                            return false;
+                        }
+                        byte[] out = Avb.resign(img, key, null, p);
+                        Avb.verify(out, pkmd, p);
+                        WorkflowState.writeBytesAtomic(buildOut, out);
+                        ui.log("✓ " + p + " 已基于备份重签（" + out.length + " B）");
+                    } else if ("init_boot".equals(p)) {
+                        byte[] stock = WorkflowState.readBytes(tmpCopy);
+                        byte[] patched = WorkflowState.readBytes(privPatch);
+                        if (stock == null || patched == null) {
+                            ui.log("✗ 读取 init_boot 备份或私有补丁失败");
+                            return false;
+                        }
+                        ui.log("  init_boot 备份底本 " + stock.length + " B + 私有补丁 "
+                                + patched.length + " B → 重签…");
+                        byte[] out = Avb.resign(stock, key, patched, "init_boot");
+                        Avb.verify(out, pkmd, "init_boot");
+                        WorkflowState.writeBytesAtomic(buildOut, out);
+                        ui.log("✓ init_boot 已重签（新内容 " + patched.length + " B）");
+                    } else if ("devinfo".equals(p)) {
+                        byte[] dev = WorkflowState.readBytes(tmpCopy);
+                        if (dev == null || dev.length < 4096 || dev.length > 65536
+                                || (dev.length % 4096) != 0) {
+                            ui.log("✗ devinfo 备份大小异常");
+                            return false;
+                        }
+                        dev[0x0D] = 0;
+                        dev[0x0E] = 0;
+                        Avb.writeU32(dev, 0x94, pkmd.length);
+                        System.arraycopy(pkmd, 0, dev, 0x98, pkmd.length);
+                        WorkflowState.writeBytesAtomic(buildOut, dev);
+                        ui.log("✓ devinfo.img 已基于备份写入公钥（is_unlocked=0）");
+                    } else {
+                        // boot / vendor_boot / dtbo / recovery：在私有副本原地改写 vbmeta 块，① 备份原样不动
+                        long size = tmpCopy.length();
+                        byte[] last = readSlice(tmpCopy, size - 4096L, 4096);
+                        long[] f = Avb.footer(last);
+                        if (f == null) {
+                            ui.log("✗ " + p + " 备份缺少 AVB footer");
+                            return false;
+                        }
+                        long voff = f[0], vsize = f[1];
+                        if (voff <= 0 || vsize <= 0 || voff + vsize > size - Avb.FOOTER_SIZE) {
+                            ui.log("✗ " + p + " 备份 footer 偏移异常");
+                            return false;
+                        }
+                        byte[] blob = readSlice(tmpCopy, voff, (int) vsize);
+                        byte[] newBlob = Avb.resignBlob(blob, key);
+                        Avb.verifyBlobSignature(newBlob, pkmd);
+                        writeSlice(tmpCopy, voff, newBlob);
+                        Files.move(tmpCopy.toPath(), buildOut.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING,
+                                StandardCopyOption.ATOMIC_MOVE);
+                        ui.log("✓ " + p + " 已基于备份重签（vbmeta@0x" + Long.toHexString(voff) + "）");
+                    }
+                } finally {
+                    if (tmpCopy.exists()) tmpCopy.delete();
+                }
+            }
+
+            // 6) 对 staged_building/ 内全部 8 份产物做密钥/签名/内容哈希终验并计算摘要
+            Map<String, WorkflowState.PartEntry> signedEntries =
+                    new LinkedHashMap<String, WorkflowState.PartEntry>();
+            for (int i = 0; i < WorkflowState.PART.length; i++) {
+                String p = WorkflowState.PART[i];
+                File built = store.buildingImageFile(p);
+                long expectedSize = bm.parts.get(p).size;
+                if (!built.isFile() || built.length() != expectedSize) {
+                    ui.log("✗ 生成产物大小与备份不一致: " + p);
+                    return false;
+                }
+                String keyErr = verifyStagedImageMatchesKey(p, built, pkmd);
+                if (keyErr != null) {
+                    ui.log("✗ 生成产物公钥/签名自检失败(" + p + "): " + keyErr);
+                    return false;
+                }
+                String sha = WorkflowState.sha256Local(built);
+                String md5 = WorkflowState.md5Local(built);
+                if (sha.isEmpty() || md5.isEmpty()) {
+                    ui.log("✗ 计算生成产物摘要失败: " + p);
+                    return false;
+                }
+                signedEntries.put(p, new WorkflowState.PartEntry(p, built.length(), sha, md5));
+            }
+
+            String pkgTime = now();
+            String fpShort = expectedFp.substring(0, 12);
+            WorkflowState.SignedManifest manifest = new WorkflowState.SignedManifest(
+                    3, live, expectedFp, fpShort, pkgTime, bm.backupDir, signedEntries);
+            String humanManifest = manifest.formatHumanManifest();
+
+            // 7) 导出到共享 signed/ 并校验
+            if (!ops.mkdirs(signedDir)) {
+                ui.log("✗ 无法创建共享 signed/ 目录: " + signedDir);
                 return false;
             }
+            for (int i = 0; i < WorkflowState.PART.length; i++) {
+                String p = WorkflowState.PART[i];
+                File built = store.buildingImageFile(p);
+                String sharedDst = signedDir + "/" + p + ".img";
+                DeviceOps.OpResult cp = ops.copyPrivateToShared(built, sharedDst);
+                if (!cp.ok || !signedEntries.get(p).sha256.equals(ops.sha256File(sharedDst))) {
+                    ui.log("✗ 导出或回读校验 signed/" + p + ".img 失败");
+                    return false;
+                }
+            }
+            if (!writeSharedTextVerified(signedDir + "/manifest.txt", humanManifest)) {
+                ui.log("✗ 写入或回读校验 signed/manifest.txt 失败");
+                return false;
+            }
+
+            // 8) 导出可机外备份的完整刷写包 signed_backup_<ts>/ 并全量回读校验
+            String tsDir = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            String exportDir = backupSignedPrefix + tsDir;
+            String exportKeysDir = exportDir + "/keys";
+            if (!ops.mkdirs(exportDir) || !ops.mkdirs(exportKeysDir)) {
+                ui.log("✗ 无法创建可导出刷写包目录: " + exportDir);
+                return false;
+            }
+            ui.log("可导出完整刷写包目录: " + exportDir);
+
+            for (int i = 0; i < WorkflowState.PART.length; i++) {
+                if (abort) {
+                    ui.log("✗ 已停止");
+                    return false;
+                }
+                String p = WorkflowState.PART[i];
+                DeviceOps.OpResult cp = ops.copyPrivateToShared(
+                        store.buildingImageFile(p), exportDir + "/" + p + ".img");
+                if (!cp.ok) {
+                    ui.log("✗ 导出 " + p + ".img 失败: " + cp.message);
+                    return false;
+                }
+            }
+
+            String pemText = ops.readSharedText(keysDir + "/avb_private.pem");
+            if (pemText == null || !writeSharedTextVerified(exportKeysDir + "/avb_private.pem", pemText)) {
+                ui.log("✗ 导出私钥写入或校验失败");
+                return false;
+            }
+            if (!writeSharedBytesVerified(exportKeysDir + "/avb_pkmd.bin", pkmd)) {
+                ui.log("✗ 导出 avb_pkmd.bin 写入或校验失败");
+                return false;
+            }
+            if (!writeSharedTextVerified(exportKeysDir + "/key_info.txt",
+                    buildKeyInfoText(fpShort, expectedFp))) {
+                ui.log("✗ 导出 key_info.txt 写入或校验失败");
+                return false;
+            }
+            DeviceOps.OpResult cpPatch = ops.copyPrivateToShared(
+                    privPatch, exportDir + "/init_boot_patched.img");
+            if (!cpPatch.ok) {
+                ui.log("✗ 导出 init_boot_patched.img 失败: " + cpPatch.message);
+                return false;
+            }
+            if (!writeSharedTextVerified(exportDir + "/manifest.txt", humanManifest)) {
+                ui.log("✗ 导出 manifest.txt 写入或回读校验失败");
+                return false;
+            }
+            if (!writeSharedTextVerified(exportDir + "/README.txt", BACKUP_README)) {
+                ui.log("✗ 导出 README.txt 写入或回读校验失败");
+                return false;
+            }
+
+            ui.log("— 导出包全量回读校验 —");
+            for (int i = 0; i < WorkflowState.PART.length; i++) {
+                String p = WorkflowState.PART[i];
+                String expectedSha = signedEntries.get(p).sha256;
+                if (!expectedSha.equals(ops.sha256File(exportDir + "/" + p + ".img"))) {
+                    ui.log("✗ 导出包回读校验失败: " + p + ".img");
+                    return false;
+                }
+            }
+            String backedPem = ops.readSharedText(exportKeysDir + "/avb_private.pem");
+            if (backedPem == null) {
+                ui.log("✗ 导出包私钥无法回读");
+                return false;
+            }
+            AvbKey backedKey = AvbKey.fromPkcs8(pemDecode(backedPem));
+            if (!expectedFp.equals(WorkflowState.sha256Hex(backedKey.pkmd()))) {
+                ui.log("✗ 导出包私钥推导公钥与清单不一致");
+                return false;
+            }
+            if (!expectedFp.equals(ops.sha256File(exportKeysDir + "/avb_pkmd.bin"))) {
+                ui.log("✗ 导出包 avb_pkmd.bin 回读不一致");
+                return false;
+            }
+            if (!humanManifest.equals(ops.readSharedText(exportDir + "/manifest.txt"))) {
+                ui.log("✗ 导出包 manifest.txt 回读内容不一致");
+                return false;
+            }
+            if (!BACKUP_README.equals(ops.readSharedText(exportDir + "/README.txt"))) {
+                ui.log("✗ 导出包 README.txt 回读内容不一致");
+                return false;
+            }
+            if (!WorkflowState.sha256Local(privPatch)
+                    .equals(ops.sha256File(exportDir + "/init_boot_patched.img"))) {
+                ui.log("✗ 导出包 init_boot_patched.img 回读不一致");
+                return false;
+            }
+
+            // 9) 整套校验全部通过后，原子提交私有刷写副本、SignedManifest 与 s4_ok
+            for (int i = 0; i < WorkflowState.PART.length; i++) {
+                String p = WorkflowState.PART[i];
+                Files.move(store.buildingImageFile(p).toPath(),
+                        store.stagedImageFile(p).toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            }
+            store.writeSignedManifest(manifest);
+
+            Map<String, String> s4 = new LinkedHashMap<String, String>();
+            s4.put("schema_version", WorkflowState.SCHEMA_VERSION);
+            s4.put("role", ROLE_SIGNED_PACKAGE);
+            live.writeTo(s4);
+            s4.put("dir", exportDir);
+            s4.put("backup_dir", bm.backupDir);
+            s4.put("key_fp_sha256", manifest.keyFpSha256);
+            s4.put("manifest_time", manifest.time);
+            s4.put("manifest_sha256", manifest.digestSha256());
+            s4.put("time", now());
+            store.writeMarker("s4_ok", s4);
+
+            ui.log("✓ 7 个已签名 AVB 镜像 + devinfo.img + 私钥 + manifest.txt + README.txt 全部校验一致");
+            ui.log("✓ ④ 完成 —— 已生成完整刷写包：" + exportDir);
+
+            ui.showInfo("④ 完整刷写包已生成 · 请复制到手机之外",
+                    "导出目录：\n"
+                            + "   " + exportDir + "\n\n"
+                            + "里面包含：\n"
+                            + "   keys/                  私钥（指纹 " + fpShort + "）\n"
+                            + "   *.img                  7 个签名镜像 + devinfo.img\n"
+                            + "   manifest.txt           各镜像 MD5 / SHA-256\n"
+                            + "   init_boot_patched.img  私有验收后的修补镜像\n"
+                            + "   README.txt             说明\n\n"
+                            + "⚠ 请先把该目录复制到手机之外，再进行「⑤ 刷入并验证」。");
+            return true;
+        } finally {
+            store.clearStagedBuilding();
         }
-
-        Map<String, String> m = new LinkedHashMap<String, String>();
-        m.put("dir", dir);
-        m.put("key_fp_sha256", manifest.keyFpSha256);
-        m.put("slot", manifest.identity.slot);
-        m.put("time", now());
-        store.writeMarker("s4_ok", m);
-
-        ui.log("✓ 8 个签名镜像 + 私钥 + 公钥 + manifest.txt + README.txt 全部回读校验一致");
-        ui.log("✓ 备份完成：" + dir);
-
-        ui.showInfo("④ 全签名备份已生成 · 请复制到手机之外",
-                "备份目录：\n"
-                        + "   " + dir + "\n\n"
-                        + "里面包含：\n"
-                        + "   keys/                  私钥（指纹 " + manifest.keyFpShort + "）\n"
-                        + "   *.img                  8 个已签名镜像\n"
-                        + "   manifest.txt           各镜像 MD5 / SHA-256\n"
-                        + "   init_boot_patched.img  修补后的 init_boot\n"
-                        + "   README.txt             说明\n\n"
-                        + "⚠ 现在就把这个目录复制到手机之外。\n"
-                        + "确认复制完成后，再进行「⑤ 刷入」。");
-        return true;
     }
 
-    // ------------------------------------------------------------ ⑤ 刷入
+    // ------------------------------------------------------------ ⑤ 刷入并验证
 
     public boolean runStepFlash() throws Exception {
-        ActiveRun run = tryAcquireOperation("⑤ 刷入");
+        ActiveRun run = tryAcquireOperation("⑤ 刷入并验证");
         if (run == null) return false;
         try {
             return runStepFlashLocked();
@@ -1298,35 +1336,84 @@ public final class FlashEngine {
     private boolean runStepFlashLocked() throws Exception {
         clearAbort();
         inActiveFlashWrite = false;
-        ui.log("========== ⑤ 刷入（安全预检查）==========");
+        ui.log("========== ⑤ 刷入并验证（安全预检查）==========");
 
         if (!ops.isRoot()) {
             ui.log("✗ 没有 root 权限");
             return false;
         }
 
-        // 1) 实时读取设备机型、构建版本、槽位并核对（杜绝默认 _b 写错槽）
-        WorkflowState.DeviceIdentity live = verifyLiveMatchesStep1();
-        if (live == null) return false;
+        WorkflowState.DeviceIdentity live = WorkflowState.DeviceIdentity.readLive(ops);
+        String envErr = live.validateSupported();
+        if (envErr != null) {
+            ui.log("✗ 设备/系统校验失败: " + envErr);
+            return false;
+        }
 
         WorkflowState.SignedManifest manifest = store.readSignedManifest();
         if (manifest == null) {
-            ui.log("✗ 缺少私有签名清单，请先执行「③ 生成签名文件」");
+            ui.log("✗ 缺少私有刷写清单，请先执行「④ 签名备份镜像并生成刷写包」");
             return false;
         }
         String diff = live.diffAgainst(manifest.identity);
         if (diff != null) {
-            ui.log("✗ 实时设备状态与签名清单不一致，已中止刷写: " + diff);
+            ui.log("✗ 实时设备状态与刷写清单不一致，已中止刷写: " + diff);
             return false;
         }
+
+        WorkflowState.FlashJournal existingJournal = store.readFlashJournal();
+        boolean resumingSame = existingJournal != null
+                && existingJournal.isIncomplete()
+                && existingJournal.matchesManifest(manifest);
+
+        boolean recoveredLegacy = false;
+        if (resumingSame) {
+            // 中断续刷（包括从旧版 v2 升级后恢复未完成事务）：继续使用原事务绑定的私有镜像、清单和日志
+            ui.log("⚠ 检测到未完成的刷写事务，将使用原事务材料进入恢复续刷流程：");
+            ui.log(existingJournal.summaryText());
+            Map<String, String> s4 = store.readMarker("s4_ok");
+            if (manifest.version != 3 || !isValidV3Step4Marker(s4, manifest, live, null)) {
+                recoveredLegacy = true;
+            }
+        } else {
+            // 首次刷写必须在引擎入口强校验 ④ 已完成且与本次刷写清单精确匹配
+            if (manifest.version != 3) {
+                ui.log("✗ 检测到旧版本（v" + manifest.version + "）刷写清单，首次刷写拒绝复用；请按新流程重新执行 ①~④");
+                return false;
+            }
+            Map<String, String> s3 = store.readMarker("s3_ok");
+            if (s3 == null || !WorkflowState.SCHEMA_VERSION.equals(s3.get("schema_version"))
+                    || !ROLE_KEY_READY.equals(s3.get("role"))
+                    || !manifest.keyFpSha256.equals(s3.get("fp_sha256"))) {
+                ui.log("✗ 步骤 ③ 密钥状态缺失或与刷写清单指纹不匹配，已中止（未写入任何分区）");
+                return false;
+            }
+            Map<String, String> s4 = store.readMarker("s4_ok");
+            if (!isValidV3Step4Marker(s4, manifest, live, s3.get("fp_sha256"))) {
+                ui.log("✗ 缺少有效的步骤 ④ 完成记录，或完成记录与本次刷写清单不匹配，已中止（未写入任何分区）");
+                ui.log("  请先完成「④ 签名备份镜像并生成刷写包」。");
+                return false;
+            }
+            WorkflowState.BackupManifest bm = verifyLiveAndStep1BackupManifest();
+            if (bm == null) return false;
+            if (!bm.backupDir.equals(s4.get("backup_dir"))) {
+                ui.log("✗ 步骤 ④ 刷写包并非基于当前 ① 备份生成，请重新执行 ④");
+                return false;
+            }
+            if (existingJournal != null && existingJournal.isIncomplete()) {
+                ui.log("⚠ 检测到旧版本未完成的刷写记录，将全量写入当前整套镜像以恢复一致：");
+                ui.log(existingJournal.summaryText());
+            }
+        }
+
         ui.log("✓ 设备/版本/槽位核对通过: " + live.summary());
 
-        // 2) 严禁自动生成密钥：校验已有私钥推导公钥与清单一致
-        AvbKey key = loadAndVerifyExistingKey(manifest);
+        // 严禁自动生成密钥：校验已有私钥推导公钥与清单一致
+        AvbKey key = loadAndVerifyExistingKey(manifest.keyFpSha256, "刷写清单");
         if (key == null) return false;
         byte[] pkmd = key.pkmd();
 
-        // 3) 首次写入前全量校验私有暂存的 8 个镜像（大小、SHA-256、AVB 签名/公钥、目标分区大小）
+        // 首次写入前全量校验私有暂存的 8 个镜像（大小、SHA-256、AVB 签名/公钥、目标分区大小）
         if (!verifyAllStagedImages(manifest, pkmd, true)) {
             return false;
         }
@@ -1337,21 +1424,9 @@ public final class FlashEngine {
             return false;
         }
 
-        WorkflowState.FlashJournal existingJournal = store.readFlashJournal();
-        boolean resumingSame = existingJournal != null
-                && existingJournal.isIncomplete()
-                && existingJournal.matchesManifest(manifest);
-        if (resumingSame) {
-            ui.log("⚠ 检测到上次中断的刷写事务，将进入恢复续刷流程：");
-            ui.log(existingJournal.summaryText());
-        } else if (existingJournal != null && existingJournal.isIncomplete()) {
-            ui.log("⚠ 检测到旧版本未完成的刷写记录，将全量写入当前整套镜像以恢复一致：");
-            ui.log(existingJournal.summaryText());
-        }
-
-        // 4) 10 秒倒计时危险性确认（确认前取消属于普通取消）
+        // 10 秒倒计时危险性确认（确认前取消属于普通取消）
         String confirmMsg = buildFlashText(live, manifest, resumingSame ? existingJournal : null);
-        if (!ui.confirmCountdown("⑤ 刷入 · 危险性确认（槽位 " + live.slot + "）",
+        if (!ui.confirmCountdown("⑤ 刷入并验证 · 危险性确认（槽位 " + live.slot + "）",
                 confirmMsg, "我已备份，开始刷入")) {
             ui.log("✗ 已取消，未写入任何分区");
             return false;
@@ -1384,7 +1459,7 @@ public final class FlashEngine {
                     store.writeFlashJournal(journal);
                     ui.log("✗ 刷写已中断！");
                     ui.log(journal.summaryText());
-                    ui.log("⚠ 切勿重启！重启按钮已禁用，请重新执行「⑤ 刷入」补齐剩余分区并确认整套一致。");
+                    ui.log("⚠ 切勿重启！重启按钮与 ①~④ 已锁定，请重新执行「⑤ 刷入并验证」补齐剩余分区。");
                     return false;
                 }
 
@@ -1392,7 +1467,6 @@ public final class FlashEngine {
                 File stagedFile = store.stagedImageFile(part);
                 WorkflowState.PartEntry entry = manifest.parts.get(part);
 
-                // 恢复流程：若该分区此前已标记 VERIFIED，先回读核验是否仍与清单一致
                 if (journal.partStatus.get(part) == WorkflowState.PartStatus.VERIFIED) {
                     String currentDevSha = ops.sha256Device(dev, entry.size);
                     if (entry.sha256.equals(currentDevSha)) {
@@ -1404,7 +1478,6 @@ public final class FlashEngine {
                     ui.log("  ⚠ " + part + " 回读与清单不符，将重新写入");
                 }
 
-                // 临写前再次复核私有副本摘要（防运行时被篡改/损坏）
                 String stagedSha = WorkflowState.sha256Local(stagedFile);
                 if (!entry.sha256.equals(stagedSha) || stagedFile.length() != entry.size) {
                     if (journal.hasAnyWriteStarted()) {
@@ -1419,7 +1492,6 @@ public final class FlashEngine {
                     return false;
                 }
 
-                // 标记进入实际写入阶段并先落盘进度日志
                 inActiveFlashWrite = true;
                 journal.partStatus.put(part, WorkflowState.PartStatus.WRITING);
                 store.writeFlashJournal(journal);
@@ -1433,14 +1505,13 @@ public final class FlashEngine {
                     store.writeFlashJournal(journal);
                     ui.log("✗ 写入失败: " + part + " " + wr.message);
                     ui.log(journal.summaryText());
-                    ui.log("⚠ 切勿重启！重启按钮已禁用，请排查原因后重跑 ⑤ 或从原厂备份恢复。");
+                    ui.log("⚠ 切勿重启！重启按钮已禁用，请排查原因后重跑 ⑤ 或从备份恢复。");
                     return false;
                 }
 
                 journal.partStatus.put(part, WorkflowState.PartStatus.WRITTEN);
                 store.writeFlashJournal(journal);
 
-                // 回读分区并与不可变的私有 SignedManifest SHA-256 比对
                 String devSha = ops.sha256Device(dev, entry.size);
                 if (!entry.sha256.equals(devSha)) {
                     journal.partStatus.put(part, WorkflowState.PartStatus.FAILED);
@@ -1451,7 +1522,7 @@ public final class FlashEngine {
                     ui.log("   清单 SHA-256: " + entry.sha256);
                     ui.log("   分区 SHA-256: " + devSha);
                     ui.log(journal.summaryText());
-                    ui.log("⚠ 切勿重启！重启按钮已禁用，请重刷 ⑤ 或从原厂备份恢复。");
+                    ui.log("⚠ 切勿重启！重启按钮已禁用，请重刷 ⑤ 或从备份恢复。");
                     return false;
                 }
 
@@ -1461,7 +1532,6 @@ public final class FlashEngine {
                 ui.log("  ✓ 回读一致 " + part + " (" + dev + ")");
             }
 
-            // 终检：必须全部 8 个分区都为 VERIFIED 且回读哈希等于清单哈希
             for (int i = 0; i < WorkflowState.FLASH_ORDER.length; i++) {
                 String p = WorkflowState.FLASH_ORDER[i];
                 WorkflowState.PartEntry e = manifest.parts.get(p);
@@ -1480,9 +1550,14 @@ public final class FlashEngine {
             store.writeFlashJournal(journal);
 
             Map<String, String> s5 = new LinkedHashMap<String, String>();
+            s5.put("schema_version", WorkflowState.SCHEMA_VERSION);
             live.writeTo(s5);
             s5.put("key_fp_sha256", manifest.keyFpSha256);
             s5.put("manifest_time", manifest.time);
+            s5.put("manifest_sha256", manifest.digestSha256());
+            if (recoveredLegacy) {
+                s5.put("recovered_legacy", "true");
+            }
             s5.put("time", now());
             store.writeMarker("s5_ok", s5);
 
@@ -1520,7 +1595,7 @@ public final class FlashEngine {
             if (j != null && j.isIncomplete()) {
                 ui.log(j.summaryText());
             }
-            ui.log("  请重新执行「⑤ 刷入」完成整套写入与校验后再重启。");
+            ui.log("  请重新执行「⑤ 刷入并验证」完成整套写入与校验后再重启。");
             return false;
         }
         String msg = "确认 8 个分区均已验证一致。\n\n"
@@ -1538,9 +1613,9 @@ public final class FlashEngine {
         return true;
     }
 
-    // ------------------------------------------------------------ 镜像/设备校验辅助
+    // ------------------------------------------------------------ 前置校验辅助
 
-    private WorkflowState.DeviceIdentity verifyLiveMatchesStep1() {
+    private WorkflowState.BackupManifest verifyLiveAndStep1BackupManifest() {
         WorkflowState.DeviceIdentity live = WorkflowState.DeviceIdentity.readLive(ops);
         String envErr = live.validateSupported();
         if (envErr != null) {
@@ -1548,18 +1623,47 @@ public final class FlashEngine {
             return null;
         }
         Map<String, String> s1 = store.readMarker("s1_ok");
-        WorkflowState.DeviceIdentity s1Id = WorkflowState.DeviceIdentity.readFrom(s1);
-        if (s1 == null || s1Id == null) {
-            ui.log("✗ 缺少步骤 ① 的私有状态记录，请先执行「① 备份原厂镜像」");
+        WorkflowState.BackupManifest bm = store.readBackupManifest();
+        if (s1 == null || !WorkflowState.SCHEMA_VERSION.equals(s1.get("schema_version"))
+                || bm == null) {
+            ui.log("✗ 缺少有效的步骤 ① 当前分区备份记录，请先执行「① 备份当前分区」");
             return null;
         }
-        String diff = live.diffAgainst(s1Id);
+        if (!bm.digestSha256().equals(s1.get("backup_manifest_sha256"))) {
+            ui.log("✗ 步骤 ① 私有备份清单摘要不匹配，请重新执行「① 备份当前分区」");
+            return null;
+        }
+        String diff = live.diffAgainst(bm.identity);
         if (diff != null) {
             ui.log("✗ 当前设备状态与 ① 备份时不一致，已中止: " + diff);
-            ui.log("  请重新从「① 备份原厂镜像」开始。");
+            ui.log("  请重新从「① 备份当前分区」开始。");
             return null;
         }
-        return live;
+        return bm;
+    }
+
+    private Map<String, String> verifyStep2MarkerAndPrivatePatch(WorkflowState.BackupManifest bm)
+            throws Exception {
+        Map<String, String> s2 = store.readMarker("s2_ok");
+        if (s2 == null || !WorkflowState.SCHEMA_VERSION.equals(s2.get("schema_version"))) {
+            ui.log("✗ 缺少步骤 ② 的私有补丁验收记录，请先执行「② 验收修补后的 init_boot」");
+            return null;
+        }
+        if (!bm.rawSha256.equals(s2.get("raw_sha256"))) {
+            ui.log("✗ 步骤 ② 记录的 raw 摘要与 ① 不一致，请重新执行 ②");
+            return null;
+        }
+        File privPatch = store.privatePatchedInitBootFile();
+        if (!validatePrivatePatchFile(privPatch, bm.rawSize, bm.rawSha256)) {
+            return null;
+        }
+        String expectedPatchSha = s2.get("patch_sha256");
+        String actualPatchSha = WorkflowState.sha256Local(privPatch);
+        if (expectedPatchSha == null || !expectedPatchSha.equals(actualPatchSha)) {
+            ui.log("✗ 私有补丁副本 SHA-256 与 ② 验收记录不符（疑似被改动），已中止");
+            return null;
+        }
+        return s2;
     }
 
     private boolean verifyAllStagedImages(WorkflowState.SignedManifest manifest,
@@ -1568,17 +1672,17 @@ public final class FlashEngine {
             String p = WorkflowState.PART[i];
             WorkflowState.PartEntry entry = manifest.parts.get(p);
             if (entry == null) {
-                ui.log("✗ 签名清单缺少分区项: " + p);
+                ui.log("✗ 刷写清单缺少分区项: " + p);
                 return false;
             }
             File staged = store.stagedImageFile(p);
             if (!staged.isFile() || staged.length() != entry.size) {
-                ui.log("✗ 私有镜像缺失或大小异常: " + p + "（请重新执行 ③）");
+                ui.log("✗ 私有镜像缺失或大小异常: " + p + "（请重新执行 ④）");
                 return false;
             }
             String actualSha = WorkflowState.sha256Local(staged);
             if (!entry.sha256.equals(actualSha)) {
-                ui.log("✗ 私有镜像 SHA-256 与签名清单不符: " + p);
+                ui.log("✗ 私有镜像 SHA-256 与刷写清单不符: " + p);
                 ui.log("   清单: " + entry.sha256);
                 ui.log("   实际: " + actualSha);
                 return false;
@@ -1600,10 +1704,6 @@ public final class FlashEngine {
         return true;
     }
 
-    /**
-     * 校验已暂存镜像内嵌的公钥和 AVB 签名（以及内容 hash 描述符）与预期 pkmd 一致。
-     * 对大镜像使用 RandomAccessFile 流式读取，避免整块载入内存。
-     */
     static String verifyStagedImageMatchesKey(String part, File stagedFile, byte[] pkmd) {
         try {
             if ("devinfo".equals(part)) {
@@ -1630,7 +1730,6 @@ public final class FlashEngine {
                 Avb.verify(img, pkmd, part);
                 return null;
             }
-            // 带 footer 的大镜像：只读 footer + vbmeta blob，并流式验证内容 hash 描述符
             long fileLen = stagedFile.length();
             if (fileLen < Avb.FOOTER_SIZE + 256) return "镜像过小";
             RandomAccessFile raf = new RandomAccessFile(stagedFile, "r");
@@ -1650,7 +1749,6 @@ public final class FlashEngine {
                 raf.readFully(blob);
                 Avb.verifyBlobSignature(blob, pkmd);
 
-                // 流式校验 hash 描述符内容摘要（低内存占用）
                 byte[] partNameBytes = part.getBytes(StandardCharsets.UTF_8);
                 for (Avb.Desc d : Avb.descriptors(blob)) {
                     if (d.tag != Avb.TAG_HASH) continue;
@@ -1770,17 +1868,18 @@ public final class FlashEngine {
         }
     }
 
-    private void remindBackupKeys(String fpShort) {
-        ui.showInfo("⚠ 私钥已生成 · 必须先备份它",
+    private void remindBackupKeys(String fpShort, String fpSha256) {
+        ui.showInfo("⚠ 签名密钥已就绪 · 请先备份私钥到手机之外",
                 "这是整套方案的信任根，务必现在就备份：\n\n"
                         + "   " + keysDir + "/avb_private.pem\n"
-                        + "   指纹 " + fpShort + "\n\n"
+                        + "   指纹(短): " + fpShort + "\n"
+                        + "   SHA-256: " + fpSha256 + "\n\n"
                         + "备份到手机之外：\n"
                         + "   · 电脑 / 移动硬盘 / U 盘\n"
                         + "   · 网盘（iCloud、OneDrive、百度网盘…）\n"
                         + "   · 或另一台手机\n\n"
                         + "刷入后重启会要求清空 data，手机内的 keys 目录会被一起删除。\n"
-                        + "下一步「④ 全签名备份镜像」会把 keys + signed 打成一份备份。");
+                        + "下一步「④ 签名备份镜像并生成刷写包」将基于 ① 当前分区备份、② 私有补丁与本密钥生成完整刷写包。");
     }
 
     private String buildKeyInfoText(String fpShort, String fpSha256) {
@@ -1798,8 +1897,9 @@ public final class FlashEngine {
                 + "1) 检查环境\n"
                 + "   确认 root 权限、机型（PD2338）、系统版本、当前槽位（_a/_b）与分区是否齐全，\n"
                 + "   并将设备与槽位信息记录到应用私有目录，后续步骤严格比对。\n\n"
-                + "2) 备份 devinfo 与 7 个链式分区\n"
-                + "   逐个原样导出并写入已回读校验的 manifest.txt。\n\n"
+                + "2) 备份当前分区（devinfo + 7 个链式分区）\n"
+                + "   逐个导出当前分区备份，写入已回读校验的 manifest.txt，\n"
+                + "   并把 8 份备份的大小与 SHA-256 存入应用私有备份清单，供 ④ 离线签名核验。\n\n"
                 + "3) 导出待修补镜像\n"
                 + "   从当前槽位的 init_boot 去掉 AVB footer，得到：\n"
                 + "   " + rawFile + "\n\n"
@@ -1824,8 +1924,8 @@ public final class FlashEngine {
                 .append("  清 data 会删除手机内部存储，包括：\n")
                 .append("   ").append(keysDir).append('\n')
                 .append("   ").append(signedDir).append("\n\n")
-                .append("请确认已把私钥和全签名备份复制到手机之外。\n")
-                .append("开始写入后若中断或失败，重启功能将被锁定，直到重新刷完并验证全部 8 个分区一致。");
+                .append("请确认已把私钥和完整刷写包备份复制到手机之外。\n")
+                .append("开始写入后若中断或失败，①~④ 与重启功能将被锁定，直到重新刷完并验证全部 8 个分区一致。");
         return sb.toString();
     }
 

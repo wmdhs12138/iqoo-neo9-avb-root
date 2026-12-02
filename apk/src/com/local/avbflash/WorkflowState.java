@@ -22,6 +22,8 @@ import java.util.Map;
  */
 public final class WorkflowState {
 
+    public static final String SCHEMA_VERSION = "3";
+
     public static final String[] PART = {
             "devinfo", "vbmeta", "vbmeta_system", "boot",
             "init_boot", "vendor_boot", "dtbo", "recovery"
@@ -151,7 +153,7 @@ public final class WorkflowState {
         }
     }
 
-    // ------------------------------------------------------------ 签名清单
+    // ------------------------------------------------------------ ① 当前分区备份清单
 
     public static final class PartEntry {
         public final String name;
@@ -167,28 +169,31 @@ public final class WorkflowState {
         }
     }
 
-    public static final class SignedManifest {
+    public static final class BackupManifest {
         public final DeviceIdentity identity;
-        public final String keyFpSha256;
-        public final String keyFpShort;
+        public final String backupDir;
+        public final String rawSha256;
+        public final long rawSize;
         public final String time;
         public final Map<String, PartEntry> parts;
 
-        public SignedManifest(DeviceIdentity identity, String keyFpSha256, String keyFpShort,
-                              String time, Map<String, PartEntry> parts) {
+        public BackupManifest(DeviceIdentity identity, String backupDir, String rawSha256,
+                              long rawSize, String time, Map<String, PartEntry> parts) {
             this.identity = identity;
-            this.keyFpSha256 = keyFpSha256;
-            this.keyFpShort = keyFpShort;
-            this.time = time;
+            this.backupDir = safe(backupDir);
+            this.rawSha256 = safe(rawSha256);
+            this.rawSize = rawSize;
+            this.time = safe(time);
             this.parts = parts;
         }
 
         public String format() {
             Map<String, String> m = new LinkedHashMap<String, String>();
-            m.put("version", "2");
+            m.put("version", SCHEMA_VERSION);
             identity.writeTo(m);
-            m.put("key_fp_sha256", keyFpSha256);
-            m.put("key_fp_short", keyFpShort);
+            m.put("backup_dir", backupDir);
+            m.put("raw_sha256", rawSha256);
+            m.put("raw_size", Long.toString(rawSize));
             m.put("time", time);
             for (int i = 0; i < PART.length; i++) {
                 PartEntry e = parts.get(PART[i]);
@@ -201,38 +206,138 @@ public final class WorkflowState {
             return formatKv(m);
         }
 
+        public String digestSha256() {
+            try {
+                return sha256Hex(format().getBytes(StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        public static BackupManifest parse(String text) {
+            Map<String, String> m = parseKv(text);
+            if (m == null || !SCHEMA_VERSION.equals(m.get("version"))) return null;
+            DeviceIdentity id = DeviceIdentity.readFrom(m);
+            if (id == null) return null;
+            String dir = safe(m.get("backup_dir"));
+            String rawSha = safe(m.get("raw_sha256"));
+            String time = safe(m.get("time"));
+            long rawSz;
+            try {
+                rawSz = Long.parseLong(safe(m.get("raw_size")));
+            } catch (Exception e) {
+                return null;
+            }
+            if (dir.isEmpty() || !isHex(rawSha, 64) || rawSz <= 0 || time.isEmpty()) return null;
+
+            Map<String, PartEntry> parts = parsePartEntries(m);
+            if (parts == null) return null;
+            return new BackupManifest(id, dir, rawSha, rawSz, time, parts);
+        }
+
+        public String formatHumanManifest() {
+            StringBuilder sb = new StringBuilder();
+            sb.append("# 当前分区备份清单\n");
+            sb.append("# 时间: ").append(time).append('\n');
+            sb.append("# 设备: ").append(identity.summary()).append('\n');
+            sb.append("# 指纹: ").append(identity.fingerprint).append('\n');
+            sb.append("# <partition> <file> <size> <md5> <sha256>\n");
+            for (int i = 0; i < PART.length; i++) {
+                PartEntry e = parts.get(PART[i]);
+                sb.append(e.name).append(' ')
+                        .append(e.name).append(".img ")
+                        .append(e.size).append(' ')
+                        .append(e.md5).append(' ')
+                        .append(e.sha256).append('\n');
+            }
+            return sb.toString();
+        }
+    }
+
+    // ------------------------------------------------------------ ④ 刷写包签名清单
+
+    public static final class SignedManifest {
+        public final int version;
+        public final DeviceIdentity identity;
+        public final String keyFpSha256;
+        public final String keyFpShort;
+        public final String time;
+        public final String sourceBackupDir;
+        public final Map<String, PartEntry> parts;
+
+        public SignedManifest(DeviceIdentity identity, String keyFpSha256, String keyFpShort,
+                              String time, Map<String, PartEntry> parts) {
+            this(3, identity, keyFpSha256, keyFpShort, time, "", parts);
+        }
+
+        public SignedManifest(int version, DeviceIdentity identity, String keyFpSha256,
+                              String keyFpShort, String time, String sourceBackupDir,
+                              Map<String, PartEntry> parts) {
+            this.version = version;
+            this.identity = identity;
+            this.keyFpSha256 = keyFpSha256;
+            this.keyFpShort = keyFpShort;
+            this.time = time;
+            this.sourceBackupDir = safe(sourceBackupDir);
+            this.parts = parts;
+        }
+
+        public String format() {
+            Map<String, String> m = new LinkedHashMap<String, String>();
+            m.put("version", Integer.toString(version));
+            identity.writeTo(m);
+            m.put("key_fp_sha256", keyFpSha256);
+            m.put("key_fp_short", keyFpShort);
+            m.put("time", time);
+            if (!sourceBackupDir.isEmpty()) {
+                m.put("source_backup_dir", sourceBackupDir);
+            }
+            for (int i = 0; i < PART.length; i++) {
+                PartEntry e = parts.get(PART[i]);
+                if (e != null) {
+                    m.put("part." + e.name + ".size", Long.toString(e.size));
+                    m.put("part." + e.name + ".sha256", e.sha256);
+                    m.put("part." + e.name + ".md5", e.md5);
+                }
+            }
+            return formatKv(m);
+        }
+
+        public String digestSha256() {
+            try {
+                return sha256Hex(format().getBytes(StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        /** 兼容解析 v2（旧版升级恢复未完成刷写用）与 v3（当前版本） */
         public static SignedManifest parse(String text) {
             Map<String, String> m = parseKv(text);
-            if (m == null || !"2".equals(m.get("version"))) return null;
+            if (m == null) return null;
+            String verStr = safe(m.get("version"));
+            int ver;
+            if ("2".equals(verStr)) ver = 2;
+            else if ("3".equals(verStr)) ver = 3;
+            else return null;
+
             DeviceIdentity id = DeviceIdentity.readFrom(m);
             if (id == null) return null;
             String fp64 = safe(m.get("key_fp_sha256"));
             String fpShort = safe(m.get("key_fp_short"));
             String time = safe(m.get("time"));
+            String srcBackup = safe(m.get("source_backup_dir"));
             if (!isHex(fp64, 64) || fpShort.isEmpty() || time.isEmpty()) return null;
 
-            Map<String, PartEntry> parts = new LinkedHashMap<String, PartEntry>();
-            for (int i = 0; i < PART.length; i++) {
-                String p = PART[i];
-                String szStr = m.get("part." + p + ".size");
-                String sha = safe(m.get("part." + p + ".sha256"));
-                String md5 = safe(m.get("part." + p + ".md5"));
-                long sz;
-                try {
-                    sz = Long.parseLong(safe(szStr));
-                } catch (Exception e) {
-                    return null;
-                }
-                if (sz <= 0 || !isHex(sha, 64) || !isHex(md5, 32)) return null;
-                parts.put(p, new PartEntry(p, sz, sha, md5));
-            }
-            return new SignedManifest(id, fp64, fpShort, time, parts);
+            Map<String, PartEntry> parts = parsePartEntries(m);
+            if (parts == null) return null;
+            return new SignedManifest(ver, id, fp64, fpShort, time, srcBackup, parts);
         }
 
         /** 生成放入共享目录/备份目录的人类可读 manifest.txt */
         public String formatHumanManifest() {
             StringBuilder sb = new StringBuilder();
-            sb.append("# AVB 签名镜像清单\n");
+            sb.append("# AVB 签名刷写包清单\n");
             sb.append("# 时间: ").append(time).append('\n');
             sb.append("# 设备: ").append(identity.summary()).append('\n');
             sb.append("# 指纹: ").append(identity.fingerprint).append('\n');
@@ -248,6 +353,25 @@ public final class WorkflowState {
             }
             return sb.toString();
         }
+    }
+
+    private static Map<String, PartEntry> parsePartEntries(Map<String, String> m) {
+        Map<String, PartEntry> parts = new LinkedHashMap<String, PartEntry>();
+        for (int i = 0; i < PART.length; i++) {
+            String p = PART[i];
+            String szStr = m.get("part." + p + ".size");
+            String sha = safe(m.get("part." + p + ".sha256"));
+            String md5 = safe(m.get("part." + p + ".md5"));
+            long sz;
+            try {
+                sz = Long.parseLong(safe(szStr));
+            } catch (Exception e) {
+                return null;
+            }
+            if (sz <= 0 || !isHex(sha, 64) || !isHex(md5, 32)) return null;
+            parts.put(p, new PartEntry(p, sz, sha, md5));
+        }
+        return parts;
     }
 
     // ------------------------------------------------------------ 刷写进度日志
@@ -417,12 +541,14 @@ public final class WorkflowState {
         public final File rootDir;
         public final File stateDir;
         public final File stagedSignedDir;
+        public final File stagedBuildingDir;
         public final File workDir;
 
         public PrivateStore(File rootDir) {
             this.rootDir = rootDir;
             this.stateDir = new File(rootDir, "state");
             this.stagedSignedDir = new File(rootDir, "staged_signed");
+            this.stagedBuildingDir = new File(rootDir, "staged_building");
             this.workDir = new File(rootDir, "work");
         }
 
@@ -430,6 +556,7 @@ public final class WorkflowState {
             mkdirOrThrow(rootDir);
             mkdirOrThrow(stateDir);
             mkdirOrThrow(stagedSignedDir);
+            mkdirOrThrow(stagedBuildingDir);
             mkdirOrThrow(workDir);
         }
 
@@ -441,6 +568,10 @@ public final class WorkflowState {
 
         public File markerFile(String name) {
             return new File(stateDir, name);
+        }
+
+        public File backupManifestFile() {
+            return new File(stateDir, "backup_manifest.txt");
         }
 
         public File manifestFile() {
@@ -457,6 +588,10 @@ public final class WorkflowState {
 
         public File stagedImageFile(String part) {
             return new File(stagedSignedDir, part + ".img");
+        }
+
+        public File buildingImageFile(String part) {
+            return new File(stagedBuildingDir, part + ".img");
         }
 
         public File privatePatchedInitBootFile() {
@@ -484,10 +619,41 @@ public final class WorkflowState {
                 File f = markerFile("s" + i + "_ok");
                 if (f.exists()) f.delete();
             }
-            if (fromStep <= 3) {
+            if (fromStep <= 1) {
+                File bm = backupManifestFile();
+                if (bm.exists()) bm.delete();
+                File privPatch = privatePatchedInitBootFile();
+                if (privPatch.exists()) privPatch.delete();
+            }
+            if (fromStep <= 4) {
                 File mf = manifestFile();
                 if (mf.exists()) mf.delete();
+                clearDirFiles(stagedSignedDir);
+                clearDirFiles(stagedBuildingDir);
             }
+        }
+
+        public void clearStagedBuilding() {
+            clearDirFiles(stagedBuildingDir);
+        }
+
+        private static void clearDirFiles(File dir) {
+            if (dir == null || !dir.isDirectory()) return;
+            File[] files = dir.listFiles();
+            if (files == null) return;
+            for (int i = 0; i < files.length; i++) {
+                if (files[i].isFile()) files[i].delete();
+            }
+        }
+
+        public BackupManifest readBackupManifest() {
+            String txt = readText(backupManifestFile());
+            return txt == null ? null : BackupManifest.parse(txt);
+        }
+
+        public void writeBackupManifest(BackupManifest manifest) throws IOException {
+            ensureDirs();
+            writeTextAtomic(backupManifestFile(), manifest.format());
         }
 
         public SignedManifest readSignedManifest() {

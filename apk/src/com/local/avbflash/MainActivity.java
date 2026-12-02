@@ -31,11 +31,11 @@ public class MainActivity extends Activity {
     static final int COUNTDOWN_SEC = 10;
 
     static final String[] STEP_LABELS = {
-            "① 备份原厂镜像（devinfo + 7 个链式分区）",
-            "② 检查修补后的 init_boot",
-            "③ 生成签名文件（记得备份私钥）",
-            "④ 全签名备份镜像",
-            "⑤ 刷入（危险）",
+            "① 备份当前分区（devinfo + 7 个链式分区）",
+            "② 验收修补后的 init_boot",
+            "③ 准备签名密钥（记得备份私钥）",
+            "④ 签名备份镜像并生成刷写包",
+            "⑤ 刷入并验证（危险）",
             "⑥ 重启"
     };
 
@@ -116,11 +116,11 @@ public class MainActivity extends Activity {
                             case Click.CHECK_PATCH:
                                 engine.runStepCheckPatch();
                                 break;
-                            case Click.SIGN:
-                                engine.runStepSign();
+                            case Click.PREPARE_KEY:
+                                engine.runStepPrepareKey();
                                 break;
-                            case Click.BACKUP_SIGNED:
-                                engine.runStepBackupSigned();
+                            case Click.BUILD_PACKAGE:
+                                engine.runStepBuildSignedPackage();
                                 break;
                             case Click.FLASH:
                                 engine.runStepFlash();
@@ -282,8 +282,8 @@ public class MainActivity extends Activity {
 
         stepBtns[0].setOnClickListener(new Click(session, Click.BACKUP));
         stepBtns[1].setOnClickListener(new Click(session, Click.CHECK_PATCH));
-        stepBtns[2].setOnClickListener(new Click(session, Click.SIGN));
-        stepBtns[3].setOnClickListener(new Click(session, Click.BACKUP_SIGNED));
+        stepBtns[2].setOnClickListener(new Click(session, Click.PREPARE_KEY));
+        stepBtns[3].setOnClickListener(new Click(session, Click.BUILD_PACKAGE));
         stepBtns[4].setOnClickListener(new Click(session, Click.FLASH));
         stepBtns[5].setOnClickListener(new Click(session, Click.REBOOT));
         bStop.setOnClickListener(new Click(session, Click.STOP));
@@ -356,7 +356,7 @@ public class MainActivity extends Activity {
                 if (i < 4) {
                     label = label + "（刷写中断，已锁定）";
                 } else if (i == 4) {
-                    label = "⑤ 恢复/继续刷入（上次中断）";
+                    label = "⑤ 恢复/继续刷入并验证（上次中断）";
                 } else {
                     label = "⑥ 重启（刷写未完成，已禁用）";
                 }
@@ -372,7 +372,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------ 点击事件
 
     static final class Click implements View.OnClickListener {
-        static final int BACKUP = 1, CHECK_PATCH = 2, SIGN = 3, BACKUP_SIGNED = 4,
+        static final int BACKUP = 1, CHECK_PATCH = 2, PREPARE_KEY = 3, BUILD_PACKAGE = 4,
                 FLASH = 5, REBOOT = 6, STOP = 7;
 
         private final Session session;
