@@ -1492,6 +1492,9 @@ public final class FlashEngine {
             ui.log("⚠ 重启后会要求清 data（首次换 key），手机内的 keys/ 会被删除。");
             ui.log("⚠ 确认私钥已在手机之外有副本后再重启。");
             return true;
+        } catch (IOException e) {
+            ui.log("✗ 刷写进度日志原子提交失败，已停止后续分区写入（已保留上一次完整日志）: " + e);
+            return false;
         } finally {
             inActiveFlashWrite = false;
         }

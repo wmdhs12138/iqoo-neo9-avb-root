@@ -6,6 +6,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -58,6 +59,8 @@ public final class FlashEngineTest {
                 () -> testMidFlashRecreationBlocksConcurrentEngine(stockKey));
         runTest("10. 复审 P1：刷写日志原子替换故障注入（替换前后终止必可读旧或新完整记录）",
                 () -> testFlashJournalAtomicReplaceFaultInjection(stockKey));
+        runTest("11. 复审 P1：原子移动不支持时保留旧日志、上报失败且停止后续分区写入",
+                () -> testAtomicMoveNotSupportedAbortsBeforeNextPartition(stockKey));
 
         System.out.println("\n==========================================");
         System.out.println("ALL " + passed + " REGRESSION TESTS PASSED ✔");
@@ -698,6 +701,89 @@ public final class FlashEngineTest {
                     "corrupt leftover .tmp must not affect persisted journal");
         } finally {
             WorkflowState.atomicWriteHook = null;
+            env.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 11: 强制原子移动返回 AtomicMoveNotSupportedException → 保留旧日志、报告失败、不写下一分区
+    // =========================================================================
+    private static void testAtomicMoveNotSupportedAbortsBeforeNextPartition(AvbKey stockKey) throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine setup = env.newEngine();
+            assertTrue(setup.runStepBackup(), "step 1");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(setup.runStepCheckPatch(), "step 2");
+            assertTrue(setup.runStepSign(), "step 3");
+            assertTrue(setup.runStepBackupSigned(), "step 4");
+
+            final WorkflowState.PrivateStore store = setup.privateStore();
+            final WorkflowState.SignedManifest manifest = store.readSignedManifest();
+
+            // 11a: 直接调用 writeFlashJournal 遇到 AtomicMoveNotSupportedException 必须向上抛异常且保留旧日志
+            WorkflowState.FlashJournal baseline = WorkflowState.FlashJournal.createNew(manifest);
+            baseline.status = WorkflowState.TxStatus.INTERRUPTED;
+            baseline.partStatus.put("boot", WorkflowState.PartStatus.VERIFIED);
+            baseline.verifiedSha256.put("boot", manifest.parts.get("boot").sha256);
+            store.writeFlashJournal(baseline);
+
+            WorkflowState.atomicMover = (tmp, dst) -> {
+                throw new AtomicMoveNotSupportedException(tmp.getPath(), dst.getPath(), "forced unsupported");
+            };
+            boolean gotAtomicEx = false;
+            try {
+                WorkflowState.FlashJournal next = WorkflowState.FlashJournal.createNew(manifest);
+                next.partStatus.put("boot", WorkflowState.PartStatus.VERIFIED);
+                next.partStatus.put("init_boot", WorkflowState.PartStatus.WRITING);
+                store.writeFlashJournal(next);
+            } catch (AtomicMoveNotSupportedException expected) {
+                gotAtomicEx = true;
+            } finally {
+                WorkflowState.atomicMover = WorkflowState.DEFAULT_ATOMIC_MOVER;
+            }
+            assertTrue(gotAtomicEx, "AtomicMoveNotSupportedException must propagate upward");
+            WorkflowState.FlashJournal intact = store.readFlashJournal();
+            assertTrue(intact != null && intact.isIncomplete(), "old journal must remain intact");
+            assertEquals(WorkflowState.PartStatus.VERIFIED, intact.partStatus.get("boot"), "old boot=VERIFIED");
+            assertEquals(WorkflowState.PartStatus.PENDING, intact.partStatus.get("init_boot"), "old init_boot=PENDING");
+
+            // 11b: 刷写流程中，让第 1 个分区（boot_a）完成写入并验证落盘后，强制下一次日志提交不支持原子移动
+            store.deleteFlashJournal();
+            env.ops.flashOrderLog.clear();
+            final WorkflowState.AtomicMover defaultMover = WorkflowState.DEFAULT_ATOMIC_MOVER;
+            final int[] journalMoves = {0};
+            WorkflowState.atomicMover = (tmp, dst) -> {
+                if (dst.getName().equals("flash_journal.txt")) {
+                    journalMoves[0]++;
+                    // 第 1 次=boot WRITING, 第 2 次=boot WRITTEN, 第 3 次=boot VERIFIED；
+                    // 第 4 次=init_boot WRITING（在写 init_boot_a 之前！）→ 强制失败
+                    if (journalMoves[0] >= 4) {
+                        throw new AtomicMoveNotSupportedException(
+                                tmp.getPath(), dst.getPath(), "simulated atomic move unsupported");
+                    }
+                }
+                defaultMover.moveAtomic(tmp, dst);
+            };
+            try {
+                boolean ok = env.newEngine().runStepFlash();
+                assertFalse(ok, "runStepFlash must report failure when atomic move is unsupported");
+            } finally {
+                WorkflowState.atomicMover = WorkflowState.DEFAULT_ATOMIC_MOVER;
+            }
+
+            // 断言：仅写了 boot_a，绝未启动 init_boot_a 的分区写入；且磁盘旧日志完整保留 boot=VERIFIED, init_boot=PENDING
+            assertEquals(Collections.singletonList("/dev/block/by-name/boot_a"),
+                    env.ops.flashOrderLog, "next partition write (init_boot_a) MUST NOT start");
+            WorkflowState.FlashJournal saved = store.readFlashJournal();
+            assertTrue(saved != null && saved.isIncomplete(), "previous complete journal must remain readable");
+            assertEquals(WorkflowState.PartStatus.VERIFIED, saved.partStatus.get("boot"),
+                    "boot must stay VERIFIED in preserved journal");
+            assertEquals(WorkflowState.PartStatus.PENDING, saved.partStatus.get("init_boot"),
+                    "init_boot must stay PENDING in preserved journal");
+            assertFalse(env.newEngine().computeUiState().enabled[5], "reboot must remain disabled");
+        } finally {
+            WorkflowState.atomicMover = WorkflowState.DEFAULT_ATOMIC_MOVER;
             env.cleanup();
         }
     }

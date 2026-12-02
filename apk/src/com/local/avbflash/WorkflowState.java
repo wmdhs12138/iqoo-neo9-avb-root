@@ -7,7 +7,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -526,7 +525,22 @@ public final class WorkflowState {
         void afterAtomicMove(File dst) throws IOException;
     }
 
+    /** 仅用于故障注入测试：替换底层原子移动实现（如模拟 AtomicMoveNotSupportedException） */
+    interface AtomicMover {
+        void moveAtomic(File tmp, File dst) throws IOException;
+    }
+
+    static final AtomicMover DEFAULT_ATOMIC_MOVER = new AtomicMover() {
+        @Override
+        public void moveAtomic(File tmp, File dst) throws IOException {
+            Files.move(tmp.toPath(), dst.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE);
+        }
+    };
+
     static volatile AtomicWriteHook atomicWriteHook = null;
+    static volatile AtomicMover atomicMover = DEFAULT_ATOMIC_MOVER;
 
     public static void writeTextAtomic(File dst, String content) throws IOException {
         writeBytesAtomic(dst, content.getBytes(StandardCharsets.UTF_8));
@@ -550,14 +564,14 @@ public final class WorkflowState {
         if (hook != null) {
             hook.beforeAtomicMove(tmp, dst);
         }
-        // 严禁先 delete(dst) 再 rename：直接通过 POSIX 原子替换覆盖旧文件，消除丢失窗口
+        // 严禁先 delete(dst) 再 rename，也严禁在不支持原子移动时退化为非原子移动；
+        // 遇到 AtomicMoveNotSupportedException 或其他 I/O 错误时保留旧 dst，清理 .tmp 并向上报错。
+        AtomicMover mover = atomicMover;
         try {
-            Files.move(tmp.toPath(), dst.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(tmp.toPath(), dst.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING);
+            mover.moveAtomic(tmp, dst);
+        } catch (IOException e) {
+            tmp.delete();
+            throw e;
         }
         if (parent != null) {
             syncDirBestEffort(parent);
