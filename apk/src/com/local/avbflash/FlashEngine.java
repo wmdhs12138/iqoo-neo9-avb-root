@@ -13,11 +13,14 @@ import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -41,6 +44,12 @@ public final class FlashEngine {
 
     public static final String ROLE_KEY_READY = "key_ready";
     public static final String ROLE_SIGNED_PACKAGE = "signed_package";
+
+    /** 本刷写包会重签的 6 个链式子分区（父 vbmeta 仅更新这些子分区的 TAG_CHAIN 公钥） */
+    public static final Set<String> RESIGNED_CHAIN_CHILDREN = Collections.unmodifiableSet(
+            new HashSet<String>(Arrays.asList(
+                    "vbmeta_system", "boot", "init_boot", "vendor_boot", "dtbo", "recovery"
+            )));
 
     public interface UiCallbacks {
         void log(String line);
@@ -1085,8 +1094,14 @@ public final class FlashEngine {
                             ui.log("✗ 读取备份副本失败: " + p);
                             return false;
                         }
-                        byte[] out = Avb.resign(img, key, null, p);
-                        Avb.verify(out, pkmd, p);
+                        byte[] out;
+                        try {
+                            out = Avb.resign(img, key, null, p, RESIGNED_CHAIN_CHILDREN);
+                            Avb.verify(out, pkmd, p);
+                        } catch (Avb.AvbException ae) {
+                            ui.log("✗ " + p + " 重签被拒绝（不支持的布局或签名异常）: " + ae.getMessage());
+                            return false;
+                        }
                         WorkflowState.writeBytesAtomic(buildOut, out);
                         ui.log("✓ " + p + " 已基于备份重签（" + out.length + " B）");
                     } else if ("init_boot".equals(p)) {
@@ -1143,9 +1158,10 @@ public final class FlashEngine {
                 }
             }
 
-            // 6) 对 staged_building/ 内全部 8 份产物做密钥/签名/内容哈希终验并计算摘要
+            // 6) 对 staged_building/ 内全部 8 份产物做单份自检 + 整链父子递归校验并计算摘要
             Map<String, WorkflowState.PartEntry> signedEntries =
                     new LinkedHashMap<String, WorkflowState.PartEntry>();
+            Map<String, File> builtAvbFiles = new LinkedHashMap<String, File>();
             for (int i = 0; i < WorkflowState.PART.length; i++) {
                 String p = WorkflowState.PART[i];
                 File built = store.buildingImageFile(p);
@@ -1159,6 +1175,9 @@ public final class FlashEngine {
                     ui.log("✗ 生成产物公钥/签名自检失败(" + p + "): " + keyErr);
                     return false;
                 }
+                if (!"devinfo".equals(p)) {
+                    builtAvbFiles.put(p, built);
+                }
                 String sha = WorkflowState.sha256Local(built);
                 String md5 = WorkflowState.md5Local(built);
                 if (sha.isEmpty() || md5.isEmpty()) {
@@ -1167,6 +1186,12 @@ public final class FlashEngine {
                 }
                 signedEntries.put(p, new WorkflowState.PartEntry(p, built.length(), sha, md5));
             }
+            String chainErr = verifyPackageFullChain(store.buildingImageFile("devinfo"), builtAvbFiles, pkmd);
+            if (chainErr != null) {
+                ui.log("✗ 整链父子信任关系校验失败（拒绝开放 ⑤）: " + chainErr);
+                return false;
+            }
+            ui.log("✓ 整链父子递归校验通过（devinfo → vbmeta → 全部 6 个子分区）");
 
             String pkgTime = now();
             String fpShort = expectedFp.substring(0, 12);
@@ -1507,31 +1532,58 @@ public final class FlashEngine {
 
                 inActiveFlashWrite = true;
                 journal.partStatus.put(part, WorkflowState.PartStatus.WRITING);
+                journal.partDetail.put(part, "setrw=PENDING write=PENDING sync=PENDING setro=PENDING readback=PENDING");
                 store.writeFlashJournal(journal);
 
                 ui.log("→ 写入 " + part + " (" + (entry.size / 1048576) + " MB) → " + dev);
-                DeviceOps.OpResult wr = ops.flashFileToDevice(stagedFile, dev);
-                if (!wr.ok) {
+                DeviceOps.FlashStepResult wr = ops.flashFileToDevice(stagedFile, dev);
+                ui.log("  阶段状态(" + part + "): " + wr.stageSummary());
+
+                if (!wr.setRwOk || !wr.ddOk) {
+                    String detail = wr.stageSummary() + " readback=SKIPPED";
                     journal.partStatus.put(part, WorkflowState.PartStatus.FAILED);
+                    journal.partDetail.put(part, detail);
                     journal.status = WorkflowState.TxStatus.FAILED;
-                    journal.lastError = "写入失败(" + part + "): " + wr.message;
+                    journal.lastError = "写入失败(" + part + "): " + detail
+                            + (wr.message.isEmpty() ? "" : " | " + wr.message);
                     store.writeFlashJournal(journal);
-                    ui.log("✗ 写入失败: " + part + " " + wr.message);
+                    ui.log("✗ 写入失败: " + part + " (" + detail + ") " + wr.message);
                     ui.log(journal.summaryText());
                     ui.log("⚠ 切勿重启！重启按钮已禁用，请排查原因后重跑 ⑤ 或从备份恢复。");
                     return false;
                 }
 
+                if (!wr.syncOk || !wr.setRoOk) {
+                    // dd 成功，但 sync 或 blockdev --setro 失败：如实记录回读与各阶段状态并立即中止
+                    String devSha = ops.sha256Device(dev, entry.size);
+                    boolean rbOk = entry.sha256.equals(devSha);
+                    String detail = wr.stageSummary() + " readback=" + (rbOk ? "OK" : "FAIL");
+                    journal.partStatus.put(part, WorkflowState.PartStatus.FAILED);
+                    journal.partDetail.put(part, detail);
+                    journal.status = WorkflowState.TxStatus.FAILED;
+                    journal.lastError = "写入后续阶段失败(" + part + "): " + detail
+                            + (wr.message.isEmpty() ? "" : " | " + wr.message);
+                    store.writeFlashJournal(journal);
+                    ui.log("✗ 写入后续阶段失败(" + part + "): " + detail
+                            + (wr.message.isEmpty() ? "" : " | " + wr.message));
+                    ui.log(journal.summaryText());
+                    ui.log("⚠ 切勿重启！虽已写入分区，但同步或恢复只读失败，已停止后续分区写入并禁用重启。");
+                    return false;
+                }
+
                 journal.partStatus.put(part, WorkflowState.PartStatus.WRITTEN);
+                journal.partDetail.put(part, wr.stageSummary() + " readback=PENDING");
                 store.writeFlashJournal(journal);
 
                 String devSha = ops.sha256Device(dev, entry.size);
                 if (!entry.sha256.equals(devSha)) {
+                    String detail = wr.stageSummary() + " readback=FAIL";
                     journal.partStatus.put(part, WorkflowState.PartStatus.FAILED);
+                    journal.partDetail.put(part, detail);
                     journal.status = WorkflowState.TxStatus.FAILED;
-                    journal.lastError = "回读不一致(" + part + ")";
+                    journal.lastError = "回读不一致(" + part + "): " + detail;
                     store.writeFlashJournal(journal);
-                    ui.log("✗ 回读不一致: " + part);
+                    ui.log("✗ 回读不一致: " + part + " (" + detail + ")");
                     ui.log("   清单 SHA-256: " + entry.sha256);
                     ui.log("   分区 SHA-256: " + devSha);
                     ui.log(journal.summaryText());
@@ -1541,8 +1593,9 @@ public final class FlashEngine {
 
                 journal.partStatus.put(part, WorkflowState.PartStatus.VERIFIED);
                 journal.verifiedSha256.put(part, devSha);
+                journal.partDetail.put(part, wr.stageSummary() + " readback=OK");
                 store.writeFlashJournal(journal);
-                ui.log("  ✓ 回读一致 " + part + " (" + dev + ")");
+                ui.log("  ✓ 回读一致 " + part + " (" + dev + ", " + wr.stageSummary() + " readback=OK)");
             }
 
             for (int i = 0; i < WorkflowState.FLASH_ORDER.length; i++) {
@@ -1681,6 +1734,7 @@ public final class FlashEngine {
 
     private boolean verifyAllStagedImages(WorkflowState.SignedManifest manifest,
                                           byte[] pkmd, boolean checkLiveBlockDevices) {
+        Map<String, File> avbFiles = new LinkedHashMap<String, File>();
         for (int i = 0; i < WorkflowState.PART.length; i++) {
             String p = WorkflowState.PART[i];
             WorkflowState.PartEntry entry = manifest.parts.get(p);
@@ -1705,6 +1759,9 @@ public final class FlashEngine {
                 ui.log("✗ 私有镜像公钥/签名核对失败(" + p + "): " + keyErr);
                 return false;
             }
+            if (!"devinfo".equals(p)) {
+                avbFiles.put(p, staged);
+            }
             if (checkLiveBlockDevices) {
                 String dev = resolveDeviceNode(p, manifest.identity.slot);
                 long dsize = ops.deviceSize(dev);
@@ -1714,7 +1771,45 @@ public final class FlashEngine {
                 }
             }
         }
+        String chainErr = verifyPackageFullChain(store.stagedImageFile("devinfo"), avbFiles, pkmd);
+        if (chainErr != null) {
+            ui.log("✗ 私有刷写包整链父子信任关系核对失败: " + chainErr);
+            return false;
+        }
         return true;
+    }
+
+    /**
+     * 独立整链父子信任关系核验：
+     * 从 devinfo 提取根公钥 → 校验顶层 vbmeta → 沿 TAG_CHAIN 描述符递归校验全部 6 个子分区。
+     */
+    static String verifyPackageFullChain(File devinfoFile, Map<String, File> avbFiles, byte[] expectedPkmd) {
+        try {
+            byte[] dev = WorkflowState.readBytes(devinfoFile);
+            if (dev == null || dev.length < 0x98 + Avb.PKMD_SIZE) {
+                return "devinfo 大小异常";
+            }
+            if (dev[0x0D] != 0 || dev[0x0E] != 0) {
+                return "devinfo is_unlocked 标志非 0";
+            }
+            int pkLen = Avb.readU32(dev, 0x94);
+            if (pkLen != Avb.PKMD_SIZE) {
+                return "devinfo 公钥长度异常: " + pkLen;
+            }
+            byte[] rootPkmd = Arrays.copyOfRange(dev, 0x98, 0x98 + Avb.PKMD_SIZE);
+            if (!Arrays.equals(rootPkmd, expectedPkmd)) {
+                return "devinfo 根公钥与预期密钥不一致";
+            }
+            Set<String> reached = Avb.verifyChainRecursive(avbFiles, rootPkmd, "vbmeta");
+            for (String child : RESIGNED_CHAIN_CHILDREN) {
+                if (!reached.contains(child)) {
+                    return "父 vbmeta 链式描述符未覆盖子分区: " + child;
+                }
+            }
+            return null;
+        } catch (Exception e) {
+            return e.getMessage() != null ? e.getMessage() : e.toString();
+        }
     }
 
     static String verifyStagedImageMatchesKey(String part, File stagedFile, byte[] pkmd) {

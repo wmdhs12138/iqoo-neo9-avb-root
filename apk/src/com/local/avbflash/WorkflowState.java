@@ -399,10 +399,19 @@ public final class WorkflowState {
         public String lastError;
         public final Map<String, PartStatus> partStatus;
         public final Map<String, String> verifiedSha256;
+        public final Map<String, String> partDetail;
 
         public FlashJournal(TxStatus status, String slot, String keyFpSha256, String manifestTime,
                             String lastError, Map<String, PartStatus> partStatus,
                             Map<String, String> verifiedSha256) {
+            this(status, slot, keyFpSha256, manifestTime, lastError, partStatus, verifiedSha256,
+                    new LinkedHashMap<String, String>());
+        }
+
+        public FlashJournal(TxStatus status, String slot, String keyFpSha256, String manifestTime,
+                            String lastError, Map<String, PartStatus> partStatus,
+                            Map<String, String> verifiedSha256,
+                            Map<String, String> partDetail) {
             this.status = status;
             this.slot = safe(slot);
             this.keyFpSha256 = safe(keyFpSha256);
@@ -410,6 +419,7 @@ public final class WorkflowState {
             this.lastError = safe(lastError);
             this.partStatus = partStatus;
             this.verifiedSha256 = verifiedSha256;
+            this.partDetail = partDetail;
         }
 
         public static FlashJournal createNew(SignedManifest manifest) {
@@ -475,6 +485,13 @@ public final class WorkflowState {
             }
             if (!failed.isEmpty()) {
                 sb.append("  失败(").append(failed.size()).append("): ").append(join(failed)).append('\n');
+                for (int i = 0; i < failed.size(); i++) {
+                    String fp = failed.get(i);
+                    String det = partDetail.get(fp);
+                    if (det != null && !det.isEmpty()) {
+                        sb.append("    · ").append(fp).append(": ").append(det).append('\n');
+                    }
+                }
             }
             sb.append("  未写入(").append(pending.size()).append("): ").append(join(pending));
             if (!lastError.isEmpty()) {
@@ -498,6 +515,10 @@ public final class WorkflowState {
                 if (sha != null && !sha.isEmpty()) {
                     m.put("sha256." + p, sha);
                 }
+                String det = partDetail.get(p);
+                if (det != null && !det.isEmpty()) {
+                    m.put("detail." + p, sanitizeLine(det));
+                }
             }
             return formatKv(m);
         }
@@ -519,6 +540,7 @@ public final class WorkflowState {
 
             Map<String, PartStatus> ps = new LinkedHashMap<String, PartStatus>();
             Map<String, String> vs = new LinkedHashMap<String, String>();
+            Map<String, String> pd = new LinkedHashMap<String, String>();
             for (int i = 0; i < FLASH_ORDER.length; i++) {
                 String p = FLASH_ORDER[i];
                 PartStatus st;
@@ -530,8 +552,10 @@ public final class WorkflowState {
                 ps.put(p, st);
                 String sha = safe(m.get("sha256." + p));
                 if (!sha.isEmpty()) vs.put(p, sha);
+                String det = safe(m.get("detail." + p));
+                if (!det.isEmpty()) pd.put(p, det);
             }
-            return new FlashJournal(status, slot, fp, mt, err, ps, vs);
+            return new FlashJournal(status, slot, fp, mt, err, ps, vs, pd);
         }
     }
 

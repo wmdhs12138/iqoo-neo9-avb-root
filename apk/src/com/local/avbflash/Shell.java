@@ -36,11 +36,18 @@ public final class Shell implements DeviceOps {
     private static final String CMD_WRITE_OFFSET =
             "IFS= read -r s && IFS= read -r d && IFS= read -r sk && "
                     + "exec dd if=\"$s\" of=\"$d\" bs=4096 seek=\"$sk\" conv=notrunc 2>&1";
-    private static final String CMD_FLASH_DEV =
-            "IFS= read -r s && IFS= read -r d && "
-                    + "blockdev --setrw \"$d\" 2>&1 && "
-                    + "{ dd if=\"$s\" of=\"$d\" bs=1M conv=notrunc 2>&1; rc=$?; sync; "
-                    + "blockdev --setro \"$d\" >/dev/null 2>&1; exit $rc; }";
+    static final String CMD_FLASH_DEV =
+            "IFS= read -r s && IFS= read -r d || exit 2; "
+                    + "rw_rc=0; dd_rc=0; sync_rc=0; ro_rc=0; "
+                    + "blockdev --setrw \"$d\" 2>&1; rw_rc=$?; "
+                    + "if [ \"$rw_rc\" -eq 0 ]; then "
+                    + "dd if=\"$s\" of=\"$d\" bs=1M conv=notrunc 2>&1; dd_rc=$?; "
+                    + "sync 2>&1; sync_rc=$?; "
+                    + "blockdev --setro \"$d\" 2>&1; ro_rc=$?; "
+                    + "fi; "
+                    + "printf '\\n__AVB_RC__ rw=%d dd=%d sync=%d ro=%d\\n' \"$rw_rc\" \"$dd_rc\" \"$sync_rc\" \"$ro_rc\"; "
+                    + "if [ \"$rw_rc\" -ne 0 ] || [ \"$dd_rc\" -ne 0 ] || [ \"$sync_rc\" -ne 0 ] || [ \"$ro_rc\" -ne 0 ]; then exit 1; fi; "
+                    + "exit 0";
     private static final String CMD_SHA256_DEV =
             "set -o pipefail; IFS= read -r d && IFS= read -r c && "
                     + "dd if=\"$d\" bs=4096 count=\"$c\" 2>/dev/null | sha256sum";
@@ -242,11 +249,63 @@ public final class Shell implements DeviceOps {
     }
 
     @Override
-    public OpResult flashFileToDevice(File srcPrivateFile, String dev) {
+    public FlashStepResult flashFileToDevice(File srcPrivateFile, String dev) {
         String src = DeviceOps.requireSafeAbsolutePath(srcPrivateFile.getAbsolutePath());
         DeviceOps.requireValidBlockDevice(dev);
         R r = execFixed(CMD_FLASH_DEV, src, dev);
-        return r.ok() ? OpResult.success() : OpResult.failure(r.text());
+        return parseFlashStepResult(r);
+    }
+
+    static FlashStepResult parseFlashStepResult(R r) {
+        if (r == null) {
+            return new FlashStepResult(false, false, false, false, "null result");
+        }
+        String combined = r.text();
+        String marker = "__AVB_RC__ ";
+        int idx = r.out.lastIndexOf(marker);
+        if (idx < 0) {
+            return new FlashStepResult(false, false, false, false,
+                    "缺少阶段退出码标记(code=" + r.code + "): " + combined);
+        }
+        String line = r.out.substring(idx + marker.length()).trim();
+        int nl = line.indexOf('\n');
+        if (nl >= 0) line = line.substring(0, nl).trim();
+
+        int rw = -1, dd = -1, sync = -1, ro = -1;
+        String[] toks = line.split("\\s+");
+        for (int i = 0; i < toks.length; i++) {
+            int eq = toks[i].indexOf('=');
+            if (eq <= 0) continue;
+            String k = toks[i].substring(0, eq);
+            int val;
+            try {
+                val = Integer.parseInt(toks[i].substring(eq + 1));
+            } catch (Exception e) {
+                continue;
+            }
+            if ("rw".equals(k)) rw = val;
+            else if ("dd".equals(k)) dd = val;
+            else if ("sync".equals(k)) sync = val;
+            else if ("ro".equals(k)) ro = val;
+        }
+        if (rw < 0 || dd < 0 || sync < 0 || ro < 0) {
+            return new FlashStepResult(false, false, false, false,
+                    "无法解析阶段退出码: " + line);
+        }
+        String cleanMsg = r.out.substring(0, idx).trim();
+        if (!r.err.trim().isEmpty()) {
+            cleanMsg = cleanMsg.isEmpty() ? r.err.trim() : (cleanMsg + "\n" + r.err.trim());
+        }
+        boolean setRwOk = (rw == 0);
+        boolean ddOk = setRwOk && (dd == 0);
+        boolean syncOk = setRwOk && (sync == 0);
+        boolean setRoOk = setRwOk && (ro == 0);
+        // 若底层进程整体返回非零而标记全为 0，仍视作失败，不放过异常退出
+        if (!r.ok() && setRwOk && ddOk && syncOk && setRoOk) {
+            return new FlashStepResult(false, false, false, false,
+                    "命令异常退出(code=" + r.code + "): " + cleanMsg);
+        }
+        return new FlashStepResult(setRwOk, ddOk, syncOk, setRoOk, cleanMsg);
     }
 
     @Override

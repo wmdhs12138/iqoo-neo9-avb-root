@@ -1,9 +1,15 @@
 package com.local.avbflash;
 
+import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * AVB vbmeta 重签实现（纯 Java，无 Android 依赖）。
@@ -147,14 +153,21 @@ public final class Avb {
 
     public static List<Desc> descriptors(byte[] v) {
         List<Desc> list = new ArrayList<Desc>();
-        int descStart = 256 + (int) readU64(v, 12);
-        long auxEndL = descStart + readU64(v, 20);
+        int auxStart = 256 + (int) readU64(v, 12);
+        long auxEndL = auxStart + readU64(v, 20);
         int auxEnd = (int) Math.min(auxEndL, v.length);
-        int o = descStart;
-        while (o + 16 <= auxEnd) {
+        long descRel = readU64(v, 96);
+        long descSize = readU64(v, 104);
+        int o = auxStart;
+        int limit = auxEnd;
+        if (descSize > 0 && descRel >= 0 && auxStart + descRel + descSize <= auxEnd) {
+            o = auxStart + (int) descRel;
+            limit = o + (int) descSize;
+        }
+        while (o + 16 <= limit) {
             long tag = readU64(v, o);
             long n = readU64(v, o + 8);
-            if (tag < 0 || tag > TAG_CHAIN || n <= 0 || o + 16 + n > v.length) break;
+            if (tag < 0 || tag > TAG_CHAIN || n <= 0 || o + 16 + n > limit) break;
             Desc d = new Desc();
             d.tag = tag;
             d.off = o;
@@ -165,6 +178,75 @@ public final class Avb {
             if ((o & 7) != 0) o += 8 - (o & 7);
         }
         return list;
+    }
+
+    public static final class ChainFields {
+        public int rollbackIndexLocation;
+        public String partitionName;
+        public int pkOff;
+        public int pkLen;
+        public int flags;
+    }
+
+    /** 解析 AVB2 AvbChainPartitionDescriptor（含标准 60 字节 reserved 区） */
+    public static ChainFields chainFields(byte[] v, Desc d) throws AvbException {
+        if (d.tag != TAG_CHAIN) return null;
+        int body = d.bodyOff;
+        int len = d.bodyLen;
+        if (len < 76) {
+            throw new AvbException("chain 描述符过短: " + len);
+        }
+        int rbil = readU32(v, body);
+        int nameLen = readU32(v, body + 4);
+        int pkLen = readU32(v, body + 8);
+        int flags = readU32(v, body + 12);
+        if (nameLen <= 0 || nameLen > 128 || pkLen <= 0 || pkLen > 4096) {
+            throw new AvbException("chain 描述符字段非法: nameLen=" + nameLen + " pkLen=" + pkLen);
+        }
+        int nameOff = body + 76; // 16 字节固定字段 + 60 字节 reserved
+        int pkOff = nameOff + nameLen;
+        if (pkOff + pkLen > body + len) {
+            throw new AvbException("chain 描述符越界: nameLen=" + nameLen + " pkLen=" + pkLen + " bodyLen=" + len);
+        }
+        ChainFields cf = new ChainFields();
+        cf.rollbackIndexLocation = rbil;
+        cf.partitionName = new String(v, nameOff, nameLen, StandardCharsets.UTF_8);
+        cf.pkOff = pkOff;
+        cf.pkLen = pkLen;
+        cf.flags = flags;
+        return cf;
+    }
+
+    public static List<ChainFields> chainDescriptors(byte[] v) throws AvbException {
+        List<ChainFields> out = new ArrayList<ChainFields>();
+        for (Desc d : descriptors(v)) {
+            if (d.tag == TAG_CHAIN) {
+                out.add(chainFields(v, d));
+            }
+        }
+        return out;
+    }
+
+    /** 定位 vbmeta 自身的签名公钥偏移：优先读取 header 的 public_key_offset/size，缺省回退 lastPkOffset */
+    public static int signingPublicKeyOffset(byte[] v) throws AvbException {
+        int auxStart = 256 + (int) readU64(v, 12);
+        int auxSize = (int) readU64(v, 20);
+        int auxEnd = Math.min(auxStart + auxSize, v.length);
+        long pkRel = readU64(v, 64);
+        long pkSize = readU64(v, 72);
+        if (pkSize > 0) {
+            if (pkSize != PKMD_SIZE) {
+                throw new AvbException("不支持的 vbmeta 签名公钥长度: " + pkSize + " B");
+            }
+            long pkOffL = auxStart + pkRel;
+            if (pkRel < 0 || pkOffL + PKMD_SIZE > auxEnd) {
+                throw new AvbException("vbmeta 公钥偏移越界");
+            }
+            return (int) pkOffL;
+        }
+        int pkOff = lastPkOffset(v);
+        if (pkOff < 0) throw new AvbException("vbmeta 里找不到公钥");
+        return pkOff;
     }
 
     /** aux 里最后一处公钥（0x00000800 开头、520 字节）的位置 */
@@ -232,8 +314,7 @@ public final class Avb {
         if (readU32(v, 28) != ALG_SHA256_RSA2048) {
             throw new AvbException("不支持的签名算法: " + readU32(v, 28));
         }
-        int pkOff = lastPkOffset(v);
-        if (pkOff < 0) throw new AvbException("vbmeta 里找不到公钥");
+        int pkOff = signingPublicKeyOffset(v);
         byte[] oldPk = slice(v, pkOff, PKMD_SIZE);
 
         byte[] hash = sha256(slice(v, 0, 256), slice(v, descStart, auxSize));
@@ -247,13 +328,31 @@ public final class Avb {
         return new int[]{hashOff, sigOff};
     }
 
-    /** 换公钥并重新签名（原地） */
-    static void finishBlob(byte[] v, AvbKey key, int hashOff, int sigOff) throws Exception {
+    /**
+     * 换公钥并重新签名（原地）：
+     *  1) 替换 vbmeta 自身的签名公钥（signingPublicKeyOffset）
+     *  2) 显式解析 TAG_CHAIN 描述符并更新目标子分区的登记公钥（父子原本异钥同样正确更新；
+     *     若目标子分区原公钥长度不是 520 字节则明确报错拒绝，不留旧公钥）。
+     */
+    static void finishBlob(byte[] v, AvbKey key, int hashOff, int sigOff,
+                           Set<String> chainTargets) throws Exception {
         int descStart = 256 + (int) readU64(v, 12);
         int auxSize = (int) readU64(v, 20);
-        int pkOff = lastPkOffset(v);
-        byte[] oldPk = slice(v, pkOff, PKMD_SIZE);
-        replaceAll(v, oldPk, key.pkmd());
+        byte[] newPk = key.pkmd();
+        if (newPk.length != PKMD_SIZE) throw new AvbException("新公钥长度异常: " + newPk.length);
+
+        int pkOff = signingPublicKeyOffset(v);
+        System.arraycopy(newPk, 0, v, pkOff, PKMD_SIZE);
+
+        for (ChainFields c : chainDescriptors(v)) {
+            if (chainTargets == null || chainTargets.contains(c.partitionName)) {
+                if (c.pkLen != PKMD_SIZE) {
+                    throw new AvbException("不支持的链式子分区公钥长度: " + c.partitionName
+                            + " (" + c.pkLen + " B != " + PKMD_SIZE + " B)");
+                }
+                System.arraycopy(newPk, 0, v, c.pkOff, PKMD_SIZE);
+            }
+        }
 
         byte[] hash = sha256(slice(v, 0, 256), slice(v, descStart, auxSize));
         System.arraycopy(hash, 0, v, hashOff, HASH_SIZE);
@@ -261,25 +360,15 @@ public final class Avb {
         System.arraycopy(sig, 0, v, sigOff, SIG_SIZE);
     }
 
-    static void replaceAll(byte[] buf, byte[] from, byte[] to) throws AvbException {
-        if (from.length != to.length) throw new AvbException("公钥长度不一致");
-        int n = 0;
-        int p = 0;
-        while (true) {
-            int hit = findBytes(buf, from, p, buf.length);
-            if (hit < 0) break;
-            System.arraycopy(to, 0, buf, hit, to.length);
-            p = hit + to.length;
-            n++;
-        }
-        if (n == 0) throw new AvbException("没有替换到公钥");
-    }
-
     /** 只重签一个 vbmeta blob（内容不变） */
     public static byte[] resignBlob(byte[] blob, AvbKey key) throws Exception {
+        return resignBlob(blob, key, null);
+    }
+
+    public static byte[] resignBlob(byte[] blob, AvbKey key, Set<String> chainTargets) throws Exception {
         byte[] v = blob.clone();
         int[] off = verifyBlob(v);
-        finishBlob(v, key, off[0], off[1]);
+        finishBlob(v, key, off[0], off[1], chainTargets);
         return v;
     }
 
@@ -288,11 +377,15 @@ public final class Avb {
      */
     public static byte[] resign(byte[] img, AvbKey key, byte[] newContent, String partitionName)
             throws Exception {
+        return resign(img, key, newContent, partitionName, null);
+    }
+
+    public static byte[] resign(byte[] img, AvbKey key, byte[] newContent, String partitionName,
+                                Set<String> chainTargets)
+            throws Exception {
         Layout l = layout(img);
         byte[] v = slice(img, l.vbmetaOffset, l.vbmetaSize);
         int[] off = verifyBlob(v);
-        int descStart = 256 + (int) readU64(v, 12);
-        int auxSize = (int) readU64(v, 20);
 
         byte[] content;
         if (newContent != null) {
@@ -320,7 +413,7 @@ public final class Avb {
             content = l.hasFooter ? slice(img, 0, l.contentSize) : null;
         }
 
-        finishBlob(v, key, off[0], off[1]);
+        finishBlob(v, key, off[0], off[1], chainTargets);
 
         if (!l.hasFooter) {
             byte[] out = img.clone();
@@ -361,8 +454,8 @@ public final class Avb {
         if (!AvbKey.verify(pkmd, hash, slice(blob, hashOff + HASH_SIZE, SIG_SIZE))) {
             throw new AvbException("verify: 签名校验失败");
         }
-        int pkOff = lastPkOffset(blob);
-        if (pkOff < 0 || !Arrays.equals(slice(blob, pkOff, PKMD_SIZE), pkmd)) {
+        int pkOff = signingPublicKeyOffset(blob);
+        if (!Arrays.equals(slice(blob, pkOff, PKMD_SIZE), pkmd)) {
             throw new AvbException("verify: vbmeta 公钥与预期不一致");
         }
     }
@@ -387,11 +480,137 @@ public final class Avb {
         }
     }
 
+    /**
+     * 独立整链递归校验（类似 avbtool verify_image --follow_chain_partitions）：
+     * 从根分区（通常为 vbmeta）与根公钥（从 devinfo 提取）出发，逐级验证：
+     *  1) 当前分区 vbmeta 签名及自身公钥 == 父级期望公钥；
+     *  2) 若带 footer，流式校验其内容 hash 描述符与镜像字节一致；
+     *  3) 对每个 TAG_CHAIN 描述符，取出父级登记的子公钥，递归验证对应子镜像（确认父级登记公钥 == 子镜像实际公钥且签名有效）。
+     *
+     * 返回本轮递归覆盖到的所有已验证分区名集合。
+     */
+    public static Set<String> verifyChainRecursive(Map<String, File> partitionFiles,
+                                                   byte[] rootPkmd,
+                                                   String rootPartition) throws Exception {
+        Set<String> visited = new HashSet<String>();
+        verifyChainNode(partitionFiles, rootPartition, rootPkmd, visited);
+        return visited;
+    }
+
+    private static void verifyChainNode(Map<String, File> partitionFiles,
+                                        String part,
+                                        byte[] expectedPkmd,
+                                        Set<String> visited) throws Exception {
+        if (!visited.add(part)) {
+            throw new AvbException("检测到循环链引用: " + part);
+        }
+        File f = partitionFiles.get(part);
+        if (f == null || !f.isFile()) {
+            throw new AvbException("整链校验缺少镜像文件: " + part);
+        }
+        long fileLen = f.length();
+        if (fileLen < 256) {
+            throw new AvbException("整链校验镜像过小: " + part);
+        }
+
+        byte[] blob;
+        boolean hasFooter = false;
+        long voff = 0;
+        RandomAccessFile raf = new RandomAccessFile(f, "r");
+        try {
+            if (fileLen >= FOOTER_SIZE) {
+                byte[] tail = new byte[FOOTER_SIZE];
+                raf.seek(fileLen - FOOTER_SIZE);
+                raf.readFully(tail);
+                long[] ft = footer(tail);
+                if (ft != null) {
+                    hasFooter = true;
+                    voff = ft[0];
+                    long vsize = ft[1];
+                    long contentSize = ft[2];
+                    if (voff <= 0 || vsize <= 0 || voff + vsize > fileLen - FOOTER_SIZE
+                            || contentSize <= 0 || contentSize > voff) {
+                        throw new AvbException("整链校验 footer 范围非法: " + part);
+                    }
+                    blob = new byte[(int) vsize];
+                    raf.seek(voff);
+                    raf.readFully(blob);
+                } else {
+                    byte[] hdr = new byte[256];
+                    raf.seek(0);
+                    raf.readFully(hdr);
+                    if (!(hdr[0] == 'A' && hdr[1] == 'V' && hdr[2] == 'B' && hdr[3] == '0')) {
+                        throw new AvbException("整链校验镜像既无 footer 也不是 AVB0: " + part);
+                    }
+                    long blobLen = 256 + readU64(hdr, 12) + readU64(hdr, 20);
+                    if (blobLen <= 256 || blobLen > fileLen) {
+                        throw new AvbException("整链校验 vbmeta 大小异常: " + part);
+                    }
+                    blob = new byte[(int) blobLen];
+                    raf.seek(0);
+                    raf.readFully(blob);
+                }
+            } else {
+                throw new AvbException("整链校验镜像过小: " + part);
+            }
+
+            // 1) 用父级期望公钥验证当前分区签名与自身公钥
+            try {
+                verifyBlobSignature(blob, expectedPkmd);
+            } catch (AvbException e) {
+                throw new AvbException("整链校验失败[" + part + "]: " + e.getMessage());
+            }
+
+            // 2) 带 footer 的分区流式校验 hash 描述符内容摘要
+            if (hasFooter) {
+                byte[] nameBytes = part.getBytes(StandardCharsets.UTF_8);
+                for (Desc d : descriptors(blob)) {
+                    if (d.tag != TAG_HASH) continue;
+                    HashFields h = hashFields(blob, d, nameBytes);
+                    if (h == null) continue;
+                    if (h.imageSize <= 0 || h.imageSize > voff) {
+                        throw new AvbException("整链校验[" + part + "]: hash imageSize 非法");
+                    }
+                    byte[] salt = slice(blob, h.saltOff, h.saltLen);
+                    byte[] expectedDig = slice(blob, h.digestOff, h.digestLen);
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    md.update(salt);
+                    raf.seek(0);
+                    long rem = h.imageSize;
+                    byte[] buf = new byte[65536];
+                    while (rem > 0) {
+                        int n = raf.read(buf, 0, (int) Math.min(buf.length, rem));
+                        if (n <= 0) throw new AvbException("整链校验[" + part + "]: 镜像截断");
+                        md.update(buf, 0, n);
+                        rem -= n;
+                    }
+                    if (!Arrays.equals(md.digest(), expectedDig)) {
+                        throw new AvbException("整链校验[" + part + "]: 内容 SHA-256 与 hash 描述符不符");
+                    }
+                }
+            }
+        } finally {
+            raf.close();
+        }
+
+        // 3) 递归验证父级每个 TAG_CHAIN 描述符登记的子分区与子公钥
+        for (ChainFields c : chainDescriptors(blob)) {
+            if (!partitionFiles.containsKey(c.partitionName)) {
+                continue;
+            }
+            if (c.pkLen != PKMD_SIZE) {
+                throw new AvbException("整链校验[" + part + "->" + c.partitionName
+                        + "]: 不支持的子公钥长度 " + c.pkLen);
+            }
+            byte[] registeredChildPk = slice(blob, c.pkOff, c.pkLen);
+            verifyChainNode(partitionFiles, c.partitionName, registeredChildPk, visited);
+        }
+    }
+
     public static byte[] publicKey(byte[] img) throws Exception {
         Layout l = layout(img);
         byte[] v = slice(img, l.vbmetaOffset, l.vbmetaSize);
-        int pkOff = lastPkOffset(v);
-        if (pkOff < 0) throw new AvbException("找不到公钥");
+        int pkOff = signingPublicKeyOffset(v);
         return slice(v, pkOff, PKMD_SIZE);
     }
 }

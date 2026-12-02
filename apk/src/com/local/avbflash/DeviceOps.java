@@ -39,6 +39,42 @@ public interface DeviceOps {
         }
     }
 
+    /** 刷写单个分区的分阶段结果（分别回报 setrw、dd 写入、sync、setro 恢复只读） */
+    final class FlashStepResult {
+        public final boolean setRwOk;
+        public final boolean ddOk;
+        public final boolean syncOk;
+        public final boolean setRoOk;
+        public final String message;
+
+        public FlashStepResult(boolean setRwOk, boolean ddOk, boolean syncOk, boolean setRoOk, String message) {
+            this.setRwOk = setRwOk;
+            this.ddOk = ddOk;
+            this.syncOk = syncOk;
+            this.setRoOk = setRoOk;
+            this.message = message == null ? "" : message;
+        }
+
+        public boolean allOk() {
+            return setRwOk && ddOk && syncOk && setRoOk;
+        }
+
+        public String stageSummary() {
+            return "setrw=" + (setRwOk ? "OK" : "FAIL")
+                    + " write=" + (ddOk ? "OK" : "FAIL")
+                    + " sync=" + (syncOk ? "OK" : "FAIL")
+                    + " setro=" + (setRoOk ? "OK" : "FAIL");
+        }
+
+        public static FlashStepResult success() {
+            return new FlashStepResult(true, true, true, true, "");
+        }
+
+        public static FlashStepResult writeFailure(String msg) {
+            return new FlashStepResult(true, false, true, true, msg);
+        }
+    }
+
     boolean isRoot();
 
     String getProp(String name);
@@ -59,8 +95,8 @@ public interface DeviceOps {
     /** 将 srcFile 的内容写到 dstFile 的 4096 对齐偏移处（conv=notrunc） */
     OpResult writeBlockAtOffset(File srcFile, String dstPath, long blockSeek);
 
-    /** 将已校验的私有镜像刷入块设备（setrw -> dd -> sync -> setro） */
-    OpResult flashFileToDevice(File srcPrivateFile, String dev);
+    /** 将已校验的私有镜像刷入块设备（setrw -> dd -> sync -> setro，分别上报每阶段退出状态） */
+    FlashStepResult flashFileToDevice(File srcPrivateFile, String dev);
 
     /** 回读块设备前 bytes 字节（4096 对齐）的 SHA-256（小写 64 hex） */
     String sha256Device(String dev, long bytes);

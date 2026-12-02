@@ -82,6 +82,10 @@ public final class FlashEngineTest {
                 () -> testUpgradeFromV2PreservesIncompleteRecoveryAndSeparatesLegacyMarkers(stockKey));
         runTest("17. ⑤ 入口分流：存在未完成但不匹配的日志时在确认框前失败、0 写入、旧日志逐字节不变且保留私有镜像",
                 () -> testMismatchedIncompleteJournalFailsBeforeConfirmAndPreservesState(stockKey));
+        runTest("18. 整链父子信任关系：同钥/异钥两级链重签递归通过 + 断链拦截 + 不支持子公钥长度拒绝",
+                () -> testFullChainSameKeyDifferentKeyAndBrokenChain(stockKey));
+        runTest("19. 刷写分阶段回报：dd 成功但 sync/setro 失败必须上报失败、记录各阶段并阻断后续分区",
+                () -> testPostDdSyncAndSetRoFailuresReportedAndStopFlash(stockKey));
 
         System.out.println("\n==========================================");
         System.out.println("ALL " + passed + " REGRESSION TESTS PASSED ✔");
@@ -1044,9 +1048,9 @@ public final class FlashEngineTest {
             assertEquals(0, env.ops.flashOrderLog.size(), "zero writes on idle v2 state");
 
             // 16b: 模拟升级前正在刷写并在写入 2 个分区（boot_a, init_boot_a）后中断
-            assertTrue(env.ops.flashFileToDevice(store.stagedImageFile("boot"), "/dev/block/by-name/boot_a").ok,
+            assertTrue(env.ops.flashFileToDevice(store.stagedImageFile("boot"), "/dev/block/by-name/boot_a").allOk(),
                     "pre-write boot_a");
-            assertTrue(env.ops.flashFileToDevice(store.stagedImageFile("init_boot"), "/dev/block/by-name/init_boot_a").ok,
+            assertTrue(env.ops.flashFileToDevice(store.stagedImageFile("init_boot"), "/dev/block/by-name/init_boot_a").allOk(),
                     "pre-write init_boot_a");
             WorkflowState.FlashJournal v2Journal = WorkflowState.FlashJournal.createNew(v2m);
             v2Journal.status = WorkflowState.TxStatus.INTERRUPTED;
@@ -1163,6 +1167,252 @@ public final class FlashEngineTest {
         }
     }
 
+    // =========================================================================
+    // Test 18: 整链父子信任关系（原链同钥 / 原链异钥 / 断链拦截 / 不支持子公钥长度拒绝）
+    // =========================================================================
+    private static void testFullChainSameKeyDifferentKeyAndBrokenChain(AvbKey parentStockKey) throws Exception {
+        // 18a: 原始父 vbmeta 与全部 6 个子分区同钥 → ①~④ 生成并递归校验通过
+        Env sameEnv = createEnv("_a", parentStockKey);
+        try {
+            FlashEngine eng = sameEnv.newEngine();
+            runSteps1To4(sameEnv, eng);
+            String pem = sameEnv.ops.readSharedText(sameEnv.sharedRoot + "/keys/avb_private.pem");
+            byte[] userPkmd = AvbKey.fromPkcs8(FlashEngine.pemDecode(pem)).pkmd();
+            byte[] signedVb = WorkflowState.readBytes(eng.privateStore().stagedImageFile("vbmeta"));
+            List<Avb.ChainFields> chains = Avb.chainDescriptors(signedVb);
+            assertEquals(6, chains.size(), "same-key vbmeta must keep all 6 chain descriptors");
+            for (Avb.ChainFields cf : chains) {
+                assertTrue(Arrays.equals(userPkmd, Avb.slice(signedVb, cf.pkOff, cf.pkLen)),
+                        "same-key chain pubkey must equal userPkmd for " + cf.partitionName);
+            }
+            assertTrue(sameEnv.newEngine().runStepFlash(), "same-key chain package flashes cleanly");
+        } finally {
+            sameEnv.cleanup();
+        }
+
+        // 18b: 原始父 vbmeta 与子分区（boot / init_boot / vbmeta_system）使用不同密钥，父级正确登记子公钥
+        AvbKey childStockKey = AvbKey.generate();
+        Map<String, AvbKey> diffChildKeys = new LinkedHashMap<String, AvbKey>();
+        diffChildKeys.put("vbmeta_system", childStockKey);
+        diffChildKeys.put("boot", childStockKey);
+        diffChildKeys.put("init_boot", childStockKey);
+        diffChildKeys.put("vendor_boot", parentStockKey);
+        diffChildKeys.put("dtbo", childStockKey);
+        diffChildKeys.put("recovery", parentStockKey);
+
+        Env diffEnv = createEnvWithChildKeys("_a", parentStockKey, diffChildKeys);
+        try {
+            // 先独立确认原始异钥链可以通过递归校验
+            File origDir = new File(diffEnv.tempDir, "orig_chain_check");
+            origDir.mkdirs();
+            Map<String, File> origFiles = new LinkedHashMap<String, File>();
+            for (String p : new String[]{"vbmeta", "vbmeta_system", "boot", "init_boot", "vendor_boot", "dtbo", "recovery"}) {
+                File f = new File(origDir, p + ".img");
+                WorkflowState.writeBytesAtomic(f, diffEnv.ops.blockDevices.get("/dev/block/by-name/" + p + "_a"));
+                origFiles.put(p, f);
+            }
+            assertEquals(7, Avb.verifyChainRecursive(origFiles, parentStockKey.pkmd(), "vbmeta").size(),
+                    "original different-key chain must verify recursively");
+
+            // 运行 ①~④：父 vbmeta 中登记的旧子公钥必须全部更新为新用户公钥，且整链递归校验通过
+            FlashEngine eng = diffEnv.newEngine();
+            runSteps1To4(diffEnv, eng);
+            String pem = diffEnv.ops.readSharedText(diffEnv.sharedRoot + "/keys/avb_private.pem");
+            byte[] userPkmd = AvbKey.fromPkcs8(FlashEngine.pemDecode(pem)).pkmd();
+
+            byte[] signedVb = WorkflowState.readBytes(eng.privateStore().stagedImageFile("vbmeta"));
+            List<Avb.ChainFields> chains = Avb.chainDescriptors(signedVb);
+            assertEquals(6, chains.size(), "different-key vbmeta must keep all 6 chain descriptors");
+            for (Avb.ChainFields cf : chains) {
+                assertTrue(Arrays.equals(userPkmd, Avb.slice(signedVb, cf.pkOff, cf.pkLen)),
+                        "different-key parent chain descriptor MUST be updated to userPkmd for " + cf.partitionName);
+            }
+
+            Map<String, File> stagedAvb = new LinkedHashMap<String, File>();
+            for (String p : new String[]{"vbmeta", "vbmeta_system", "boot", "init_boot", "vendor_boot", "dtbo", "recovery"}) {
+                stagedAvb.put(p, eng.privateStore().stagedImageFile(p));
+            }
+            assertEquals(null, FlashEngine.verifyPackageFullChain(
+                    eng.privateStore().stagedImageFile("devinfo"), stagedAvb, userPkmd),
+                    "full recursive chain check MUST pass for resigned different-key package");
+            assertTrue(diffEnv.newEngine().runStepFlash(), "different-key resigned package flashes cleanly");
+
+            // 18c: 人工破坏父子链关系（父 vbmeta 中 boot 登记旧公钥但用 userKey 重签父 vbmeta，单份验签仍过）→ ⑤ 必须拦截
+            AvbKey userKey = AvbKey.fromPkcs8(FlashEngine.pemDecode(pem));
+            byte[] brokenVb = signedVb.clone();
+            int descStart = 256 + (int) Avb.readU64(brokenVb, 12);
+            int auxSize = (int) Avb.readU64(brokenVb, 20);
+            for (Avb.ChainFields cf : Avb.chainDescriptors(brokenVb)) {
+                if ("boot".equals(cf.partitionName)) {
+                    System.arraycopy(childStockKey.pkmd(), 0, brokenVb, cf.pkOff, Avb.PKMD_SIZE);
+                }
+            }
+            byte[] newHash = Avb.sha256(Avb.slice(brokenVb, 0, 256), Avb.slice(brokenVb, descStart, auxSize));
+            System.arraycopy(newHash, 0, brokenVb, 256, 32);
+            System.arraycopy(userKey.sign(newHash), 0, brokenVb, 256 + 32, 256);
+            // 单份校验 vbmeta 自身和 boot 自身均能通过，但整链递归校验必须失败！
+            Avb.verify(brokenVb, userPkmd, "vbmeta");
+            File stagedVbFile = eng.privateStore().stagedImageFile("vbmeta");
+            WorkflowState.writeBytesAtomic(stagedVbFile, brokenVb);
+            WorkflowState.SignedManifest oldM = eng.privateStore().readSignedManifest();
+            Map<String, WorkflowState.PartEntry> updatedParts = new LinkedHashMap<String, WorkflowState.PartEntry>(oldM.parts);
+            updatedParts.put("vbmeta", new WorkflowState.PartEntry(
+                    "vbmeta", brokenVb.length, WorkflowState.sha256Local(stagedVbFile), WorkflowState.md5Local(stagedVbFile)));
+            WorkflowState.SignedManifest updatedM = new WorkflowState.SignedManifest(
+                    3, oldM.identity, oldM.keyFpSha256, oldM.keyFpShort, oldM.time, oldM.sourceBackupDir, updatedParts);
+            eng.privateStore().writeSignedManifest(updatedM);
+            Map<String, String> s4 = eng.privateStore().readMarker("s4_ok");
+            s4.put("manifest_sha256", updatedM.digestSha256());
+            eng.privateStore().writeMarker("s4_ok", s4);
+            eng.privateStore().deleteFlashJournal();
+
+            diffEnv.ops.flashOrderLog.clear();
+            assertFalse(diffEnv.newEngine().runStepFlash(),
+                    "step 5 MUST reject broken parent->child chain even when individual images verify");
+            assertEquals(0, diffEnv.ops.flashOrderLog.size(), "zero writes on broken chain");
+        } finally {
+            diffEnv.cleanup();
+        }
+
+        // 18d: 不支持的链式子公钥长度（如 1032 字节 RSA-4096）→ ④ 必须明确拒绝，不开放 ⑤
+        Env badLenEnv = createEnv("_a", parentStockKey);
+        try {
+            Map<String, byte[]> badChildPks = new LinkedHashMap<String, byte[]>();
+            for (String c : new String[]{"vbmeta_system", "boot", "init_boot", "vendor_boot", "dtbo", "recovery"}) {
+                badChildPks.put(c, "boot".equals(c) ? new byte[1032] : parentStockKey.pkmd());
+            }
+            badLenEnv.ops.blockDevices.put("/dev/block/by-name/vbmeta_a",
+                    buildStandaloneVbmetaWithChains(65536, parentStockKey, badChildPks));
+            FlashEngine eng = badLenEnv.newEngine();
+            assertTrue(eng.runStepBackup(), "step 1");
+            badLenEnv.producePatchedInitBoot(badLenEnv.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng.runStepCheckPatch(), "step 2");
+            assertTrue(eng.runStepPrepareKey(), "step 3");
+            assertFalse(eng.runStepBuildSignedPackage(),
+                    "step 4 MUST reject unsupported 1032-byte child chain public key");
+            assertTrue(eng.privateStore().readMarker("s4_ok") == null, "s4_ok must not be committed");
+            assertFalse(eng.computeUiState().enabled[4], "step 5 must remain disabled");
+        } finally {
+            badLenEnv.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 19: dd 成功但后续 sync 或 blockdev --setro 失败：
+    //   19a) 真实 POSIX sh 执行 Shell.CMD_FLASH_DEV 验证退出码与阶段解析绝不漏报
+    //   19b) 端到端 ⑤ 分别模拟 sync 失败与 setro 失败：均返回失败、记录各阶段与回读、不写下一分区、禁用重启
+    // =========================================================================
+    private static void testPostDdSyncAndSetRoFailuresReportedAndStopFlash(AvbKey stockKey) throws Exception {
+        // 19a: 用真实 /system/bin/sh + 临时 stub 二进制测试 Shell.CMD_FLASH_DEV
+        File stubDir = Files.createTempDirectory("avb_shell_stub_").toFile();
+        try {
+            String shBin = new File("/system/bin/sh").canExecute() ? "/system/bin/sh" : "/bin/sh";
+            File srcFile = new File(stubDir, "src.img");
+            File dstFile = new File(stubDir, "dst.img");
+            File roLog = new File(stubDir, "ro_called.txt");
+            WorkflowState.writeTextAtomic(srcFile, "DATA");
+            WorkflowState.writeTextAtomic(dstFile, "OLD0");
+
+            // 场景 1：setrw=0, dd=0, sync=1（失败）, setro=0
+            Shell.R rSyncFail = runFlashCmdWithStubs(shBin, stubDir, srcFile, dstFile, roLog, 0, 0, 1, 0);
+            assertFalse(rSyncFail.ok(), "CMD_FLASH_DEV must exit non-zero when sync fails");
+            DeviceOps.FlashStepResult pSyncFail = Shell.parseFlashStepResult(rSyncFail);
+            assertTrue(pSyncFail.setRwOk && pSyncFail.ddOk && !pSyncFail.syncOk && pSyncFail.setRoOk,
+                    "parsed stages must report dd=OK, sync=FAIL, ro=OK: " + pSyncFail.stageSummary());
+            assertFalse(pSyncFail.allOk(), "allOk must be false when sync fails");
+
+            // 场景 2：setrw=0, dd=0, sync=0, setro=1（失败）
+            Shell.R rRoFail = runFlashCmdWithStubs(shBin, stubDir, srcFile, dstFile, roLog, 0, 0, 0, 1);
+            assertFalse(rRoFail.ok(), "CMD_FLASH_DEV must exit non-zero when blockdev --setro fails");
+            DeviceOps.FlashStepResult pRoFail = Shell.parseFlashStepResult(rRoFail);
+            assertTrue(pRoFail.setRwOk && pRoFail.ddOk && pRoFail.syncOk && !pRoFail.setRoOk,
+                    "parsed stages must report dd=OK, sync=OK, ro=FAIL: " + pRoFail.stageSummary());
+            assertFalse(pRoFail.allOk(), "allOk must be false when setro fails");
+
+            // 场景 3：setrw=0, dd=1（失败）, sync=0, setro=0 → 确认即使 dd 失败，仍尝试恢复只读
+            if (roLog.exists()) roLog.delete();
+            Shell.R rDdFail = runFlashCmdWithStubs(shBin, stubDir, srcFile, dstFile, roLog, 0, 1, 0, 0);
+            assertFalse(rDdFail.ok(), "CMD_FLASH_DEV must exit non-zero when dd fails");
+            DeviceOps.FlashStepResult pDdFail = Shell.parseFlashStepResult(rDdFail);
+            assertTrue(pDdFail.setRwOk && !pDdFail.ddOk && pDdFail.syncOk && pDdFail.setRoOk,
+                    "parsed stages must report dd=FAIL, sync=OK, ro=OK");
+            assertTrue(roLog.isFile(), "blockdev --setro must still execute after dd failure");
+
+            // 场景 4：全 0 → allOk=true
+            Shell.R rAllOk = runFlashCmdWithStubs(shBin, stubDir, srcFile, dstFile, roLog, 0, 0, 0, 0);
+            assertTrue(rAllOk.ok(), "CMD_FLASH_DEV must exit 0 when all stages succeed");
+            assertTrue(Shell.parseFlashStepResult(rAllOk).allOk(), "allOk must be true");
+        } finally {
+            deleteRecursive(stubDir);
+        }
+
+        // 19b-1: 端到端 ⑤：boot_a 写入(dd)成功但 sync 失败 → 必须返回失败、记录各阶段并阻断 init_boot_a
+        Env envSync = createEnv("_a", stockKey);
+        try {
+            runSteps1To4(envSync, envSync.newEngine());
+            envSync.ops.failSyncOnDev = "/dev/block/by-name/boot_a";
+            envSync.ops.flashOrderLog.clear();
+            assertFalse(envSync.newEngine().runStepFlash(), "step 5 must fail when sync fails after dd");
+            assertEquals(Collections.singletonList("/dev/block/by-name/boot_a"), envSync.ops.flashOrderLog,
+                    "must stop before next partition when sync fails");
+            WorkflowState.FlashJournal j = envSync.newEngine().privateStore().readFlashJournal();
+            assertTrue(j != null && j.status == WorkflowState.TxStatus.FAILED, "journal must record FAILED");
+            assertEquals(WorkflowState.PartStatus.FAILED, j.partStatus.get("boot"), "boot must be FAILED");
+            String det = j.partDetail.get("boot");
+            assertTrue(det != null && det.contains("write=OK") && det.contains("sync=FAIL")
+                    && det.contains("setro=OK") && det.contains("readback=OK"),
+                    "journal detail must record write/sync/setro/readback separately: " + det);
+            assertFalse(envSync.newEngine().computeUiState().enabled[5], "reboot must stay disabled");
+        } finally {
+            envSync.cleanup();
+        }
+
+        // 19b-2: 端到端 ⑤：boot_a 写入与同步成功，但 blockdev --setro 失败 → 必须返回失败、记录各阶段并阻断后续写入
+        Env envRo = createEnv("_a", stockKey);
+        try {
+            runSteps1To4(envRo, envRo.newEngine());
+            envRo.ops.failSetRoOnDev = "/dev/block/by-name/boot_a";
+            envRo.ops.flashOrderLog.clear();
+            assertFalse(envRo.newEngine().runStepFlash(), "step 5 must fail when setro fails after dd");
+            assertEquals(Collections.singletonList("/dev/block/by-name/boot_a"), envRo.ops.flashOrderLog,
+                    "must stop before next partition when setro fails");
+            WorkflowState.FlashJournal j = envRo.newEngine().privateStore().readFlashJournal();
+            assertTrue(j != null && j.status == WorkflowState.TxStatus.FAILED, "journal must record FAILED");
+            assertEquals(WorkflowState.PartStatus.FAILED, j.partStatus.get("boot"), "boot must be FAILED");
+            String det = j.partDetail.get("boot");
+            assertTrue(det != null && det.contains("write=OK") && det.contains("sync=OK")
+                    && det.contains("setro=FAIL") && det.contains("readback=OK"),
+                    "journal detail must record write/sync/setro/readback separately: " + det);
+            assertFalse(envRo.newEngine().computeUiState().enabled[5], "reboot must stay disabled");
+        } finally {
+            envRo.cleanup();
+        }
+    }
+
+    private static Shell.R runFlashCmdWithStubs(String shBin, File stubDir, File src, File dst,
+                                                File roLog, int rwRc, int ddRc, int syncRc, int roRc)
+            throws Exception {
+        File binDir = new File(stubDir, "bin_" + rwRc + "_" + ddRc + "_" + syncRc + "_" + roRc);
+        binDir.mkdirs();
+        writeExecutable(new File(binDir, "blockdev"),
+                "#!" + shBin + "\n"
+                        + "if [ \"$1\" = \"--setrw\" ]; then exit " + rwRc + "; fi\n"
+                        + "if [ \"$1\" = \"--setro\" ]; then echo ro > \"" + roLog.getAbsolutePath() + "\"; exit " + roRc + "; fi\n"
+                        + "exit 0\n");
+        writeExecutable(new File(binDir, "dd"),
+                "#!" + shBin + "\nexit " + ddRc + "\n");
+        writeExecutable(new File(binDir, "sync"),
+                "#!" + shBin + "\nexit " + syncRc + "\n");
+        Shell sh = new Shell(new String[]{shBin, "-c"});
+        String wrapped = "PATH=\"" + binDir.getAbsolutePath() + ":$PATH\"; " + Shell.CMD_FLASH_DEV;
+        return sh.execFixed(wrapped, src.getAbsolutePath(), dst.getAbsolutePath());
+    }
+
+    private static void writeExecutable(File f, String script) throws IOException {
+        WorkflowState.writeTextAtomic(f, script);
+        f.setExecutable(true);
+    }
+
     private static int countBackupDirs(File sharedRoot) {
         File[] list = sharedRoot.listFiles();
         if (list == null) return 0;
@@ -1242,6 +1492,15 @@ public final class FlashEngineTest {
     }
 
     private static Env createEnv(String activeSlot, AvbKey stockKey) throws Exception {
+        Map<String, AvbKey> childKeys = new LinkedHashMap<String, AvbKey>();
+        for (String c : new String[]{"vbmeta_system", "boot", "init_boot", "vendor_boot", "dtbo", "recovery"}) {
+            childKeys.put(c, stockKey);
+        }
+        return createEnvWithChildKeys(activeSlot, stockKey, childKeys);
+    }
+
+    private static Env createEnvWithChildKeys(String activeSlot, AvbKey parentKey,
+                                              Map<String, AvbKey> childKeys) throws Exception {
         File tmp = Files.createTempDirectory("avbflash_test_").toFile();
         FakeDeviceOps ops = new FakeDeviceOps();
         ops.props.put("ro.product.device", "PD2338");
@@ -1257,28 +1516,34 @@ public final class FlashEngineTest {
         byte[] devinfo = new byte[4096];
         ops.blockDevices.put("/dev/block/by-name/devinfo", devinfo);
 
+        Map<String, byte[]> chainPks = new LinkedHashMap<String, byte[]>();
+        for (Map.Entry<String, AvbKey> e : childKeys.entrySet()) {
+            chainPks.put(e.getKey(), e.getValue().pkmd());
+        }
+
         for (String slot : new String[]{"_a", "_b"}) {
             ops.blockDevices.put("/dev/block/by-name/vbmeta" + slot,
-                    buildStandaloneVbmeta(65536, stockKey));
+                    buildStandaloneVbmetaWithChains(65536, parentKey, chainPks));
             ops.blockDevices.put("/dev/block/by-name/vbmeta_system" + slot,
-                    buildStandaloneVbmeta(65536, stockKey));
+                    buildStandaloneVbmetaWithChains(65536, childKeys.get("vbmeta_system"), null));
             ops.blockDevices.put("/dev/block/by-name/init_boot" + slot,
-                    buildFooterPartition("init_boot", 2 * 1024 * 1024, 1200 * 1024, stockKey));
+                    buildFooterPartition("init_boot", 2 * 1024 * 1024, 1200 * 1024, childKeys.get("init_boot")));
             ops.blockDevices.put("/dev/block/by-name/boot" + slot,
-                    buildFooterPartition("boot", 256 * 1024, 128 * 1024, stockKey));
+                    buildFooterPartition("boot", 256 * 1024, 128 * 1024, childKeys.get("boot")));
             ops.blockDevices.put("/dev/block/by-name/vendor_boot" + slot,
-                    buildFooterPartition("vendor_boot", 256 * 1024, 128 * 1024, stockKey));
+                    buildFooterPartition("vendor_boot", 256 * 1024, 128 * 1024, childKeys.get("vendor_boot")));
             ops.blockDevices.put("/dev/block/by-name/dtbo" + slot,
-                    buildFooterPartition("dtbo", 128 * 1024, 64 * 1024, stockKey));
+                    buildFooterPartition("dtbo", 128 * 1024, 64 * 1024, childKeys.get("dtbo")));
             ops.blockDevices.put("/dev/block/by-name/recovery" + slot,
-                    buildFooterPartition("recovery", 256 * 1024, 128 * 1024, stockKey));
+                    buildFooterPartition("recovery", 256 * 1024, 128 * 1024, childKeys.get("recovery")));
         }
 
         return new Env(tmp, ops);
     }
 
-    private static byte[] buildStandaloneVbmeta(int totalSize, AvbKey key) throws Exception {
-        byte[] blob = buildVbmetaBlob(null, null, key);
+    private static byte[] buildStandaloneVbmetaWithChains(int totalSize, AvbKey key,
+                                                          Map<String, byte[]> chainChildPks) throws Exception {
+        byte[] blob = buildVbmetaBlob(null, null, key, chainChildPks);
         byte[] img = new byte[totalSize];
         System.arraycopy(blob, 0, img, 0, blob.length);
         return img;
@@ -1292,7 +1557,7 @@ public final class FlashEngineTest {
         for (int i = magic.length; i < content.length; i++) {
             content[i] = (byte) ((partName.hashCode() + i) & 0xff);
         }
-        byte[] blob = buildVbmetaBlob(partName, content, key);
+        byte[] blob = buildVbmetaBlob(partName, content, key, null);
         int voff = ((contentSize + 4095) / 4096) * 4096;
         byte[] img = new byte[partSize];
         System.arraycopy(content, 0, img, 0, content.length);
@@ -1310,32 +1575,58 @@ public final class FlashEngineTest {
         return img;
     }
 
-    private static byte[] buildVbmetaBlob(String partName, byte[] content, AvbKey key) throws Exception {
+    private static byte[] buildVbmetaBlob(String partName, byte[] content, AvbKey key,
+                                          Map<String, byte[]> chainChildPks) throws Exception {
         byte[] pkmd = key.pkmd();
-        byte[] descBytes;
+        java.io.ByteArrayOutputStream descOut = new java.io.ByteArrayOutputStream();
         if (partName != null && content != null) {
             byte[] nameBytes = partName.getBytes(StandardCharsets.UTF_8);
             byte[] salt = new byte[32];
             for (int i = 0; i < salt.length; i++) salt[i] = (byte) (i + 7);
             byte[] dig = Avb.sha256(salt, content);
-            int rawBodyLen = 56 + nameBytes.length + salt.length + dig.length;
+            // 标准 AVB2 AvbHashDescriptor: 56 字节字段 + 60 字节 reserved = 116 字节头
+            int rawBodyLen = 116 + nameBytes.length + salt.length + dig.length;
             int paddedBodyLen = ((rawBodyLen + 7) / 8) * 8;
-            descBytes = new byte[16 + paddedBodyLen];
-            Avb.writeU64(descBytes, 0, Avb.TAG_HASH);
-            Avb.writeU64(descBytes, 8, paddedBodyLen);
-            Avb.writeU64(descBytes, 16, content.length);
-            Avb.writeU32(descBytes, 16 + 40, nameBytes.length);
-            Avb.writeU32(descBytes, 16 + 44, salt.length);
-            Avb.writeU32(descBytes, 16 + 48, dig.length);
-            int p = 16 + 56;
-            System.arraycopy(nameBytes, 0, descBytes, p, nameBytes.length);
+            byte[] d = new byte[16 + paddedBodyLen];
+            Avb.writeU64(d, 0, Avb.TAG_HASH);
+            Avb.writeU64(d, 8, paddedBodyLen);
+            Avb.writeU64(d, 16, content.length);
+            byte[] alg = "sha256".getBytes(StandardCharsets.US_ASCII);
+            System.arraycopy(alg, 0, d, 24, alg.length);
+            Avb.writeU32(d, 16 + 40, nameBytes.length);
+            Avb.writeU32(d, 16 + 44, salt.length);
+            Avb.writeU32(d, 16 + 48, dig.length);
+            int p = 16 + 116;
+            System.arraycopy(nameBytes, 0, d, p, nameBytes.length);
             p += nameBytes.length;
-            System.arraycopy(salt, 0, descBytes, p, salt.length);
+            System.arraycopy(salt, 0, d, p, salt.length);
             p += salt.length;
-            System.arraycopy(dig, 0, descBytes, p, dig.length);
-        } else {
-            descBytes = new byte[0];
+            System.arraycopy(dig, 0, d, p, dig.length);
+            descOut.write(d);
         }
+        if (chainChildPks != null) {
+            int rbil = 1;
+            for (Map.Entry<String, byte[]> entry : chainChildPks.entrySet()) {
+                byte[] nameBytes = entry.getKey().getBytes(StandardCharsets.UTF_8);
+                byte[] childPk = entry.getValue();
+                // 标准 AVB2 AvbChainPartitionDescriptor: 16 字节字段 + 60 字节 reserved = 76 字节头
+                int rawBodyLen = 76 + nameBytes.length + childPk.length;
+                int paddedBodyLen = ((rawBodyLen + 7) / 8) * 8;
+                byte[] d = new byte[16 + paddedBodyLen];
+                Avb.writeU64(d, 0, Avb.TAG_CHAIN);
+                Avb.writeU64(d, 8, paddedBodyLen);
+                Avb.writeU32(d, 16, rbil++);
+                Avb.writeU32(d, 16 + 4, nameBytes.length);
+                Avb.writeU32(d, 16 + 8, childPk.length);
+                Avb.writeU32(d, 16 + 12, 0);
+                int p = 16 + 76;
+                System.arraycopy(nameBytes, 0, d, p, nameBytes.length);
+                p += nameBytes.length;
+                System.arraycopy(childPk, 0, d, p, childPk.length);
+                descOut.write(d);
+            }
+        }
+        byte[] descBytes = descOut.toByteArray();
 
         int authSize = 320;
         int rawAux = descBytes.length + pkmd.length;
@@ -1345,9 +1636,19 @@ public final class FlashEngineTest {
         v[1] = 'V';
         v[2] = 'B';
         v[3] = '0';
+        Avb.writeU32(v, 4, 1);   // required_libavb_version_major = 1
+        Avb.writeU32(v, 8, 0);   // required_libavb_version_minor = 0
         Avb.writeU64(v, 12, authSize);
         Avb.writeU64(v, 20, auxSize);
         Avb.writeU32(v, 28, Avb.ALG_SHA256_RSA2048);
+        Avb.writeU64(v, 32, 0);                 // hash_offset (in auth)
+        Avb.writeU64(v, 40, 32);                // hash_size
+        Avb.writeU64(v, 48, 32);                // signature_offset (in auth)
+        Avb.writeU64(v, 56, 256);               // signature_size
+        Avb.writeU64(v, 64, descBytes.length);  // public_key_offset (in aux)
+        Avb.writeU64(v, 72, pkmd.length);       // public_key_size
+        Avb.writeU64(v, 96, 0);                 // descriptors_offset (in aux)
+        Avb.writeU64(v, 104, descBytes.length); // descriptors_size
 
         int descStart = 256 + authSize;
         System.arraycopy(descBytes, 0, v, descStart, descBytes.length);
@@ -1378,6 +1679,8 @@ public final class FlashEngineTest {
         int blockReadCount = 0;
         String corruptReadbackPart = null;
         String failCopyOutSuffix = null;
+        String failSyncOnDev = null;
+        String failSetRoOnDev = null;
         AfterFlashHook afterFlashHook = null;
         File downloadDirRef;
 
@@ -1495,20 +1798,24 @@ public final class FlashEngineTest {
         }
 
         @Override
-        public OpResult flashFileToDevice(File srcPrivateFile, String dev) {
+        public FlashStepResult flashFileToDevice(File srcPrivateFile, String dev) {
             DeviceOps.requireValidBlockDevice(dev);
             byte[] cur = blockDevices.get(dev);
-            if (cur == null) return OpResult.failure("no such device");
+            if (cur == null) return FlashStepResult.writeFailure("no such device");
             byte[] src = WorkflowState.readBytes(srcPrivateFile);
             if (src == null || src.length != cur.length) {
-                return OpResult.failure("size mismatch");
+                return FlashStepResult.writeFailure("size mismatch");
             }
             blockDevices.put(dev, src.clone());
             flashOrderLog.add(dev);
             if (afterFlashHook != null) {
                 afterFlashHook.onFlashed(dev);
             }
-            return OpResult.success();
+            boolean syncOk = !dev.equals(failSyncOnDev);
+            boolean setRoOk = !dev.equals(failSetRoOnDev);
+            String msg = (!syncOk ? "simulated sync failure" : "")
+                    + (!setRoOk ? "simulated setro failure" : "");
+            return new FlashStepResult(true, true, syncOk, setRoOk, msg);
         }
 
         @Override
