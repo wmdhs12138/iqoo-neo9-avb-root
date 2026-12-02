@@ -16,6 +16,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 离线安全回归测试套件（不依赖真机、不依赖外部固件夹具，可在 CI / 本地直接运行）。
@@ -49,6 +52,12 @@ public final class FlashEngineTest {
                 () -> testKeyMissingAndMismatchRejection(stockKey));
         runTest("7. 确定性缺陷：原厂/签名 manifest.txt 与 README.txt 写盘与回读核验",
                 () -> testManifestAndReadmeWrittenAndVerified(stockKey));
+        runTest("8. 复审 P1：刷写中断后拦截 ①~④ 保护清单，随后 ⑤ 仍可完整恢复",
+                () -> testInterruptBlocksSteps1To4AndPreservesRecovery(stockKey));
+        runTest("9. 复审 P1：⑤ 写入中重建第二个实例，互斥锁拒绝并发刷写/备份/重签",
+                () -> testMidFlashRecreationBlocksConcurrentEngine(stockKey));
+        runTest("10. 复审 P1：刷写日志原子替换故障注入（替换前后终止必可读旧或新完整记录）",
+                () -> testFlashJournalAtomicReplaceFaultInjection(stockKey));
 
         System.out.println("\n==========================================");
         System.out.println("ALL " + passed + " REGRESSION TESTS PASSED ✔");
@@ -453,6 +462,254 @@ public final class FlashEngineTest {
         } finally {
             env.cleanup();
         }
+    }
+
+    // =========================================================================
+    // Test 8: 刷写中断后在界面与引擎入口同时拦截 ①~④，保留原清单与私有镜像，⑤ 仍可完成恢复
+    // =========================================================================
+    private static void testInterruptBlocksSteps1To4AndPreservesRecovery(AvbKey stockKey) throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine eng1 = env.newEngine();
+            assertTrue(eng1.runStepBackup(), "step 1");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng1.runStepCheckPatch(), "step 2");
+            assertTrue(eng1.runStepSign(), "step 3");
+            assertTrue(eng1.runStepBackupSigned(), "step 4");
+
+            String origManifestText = WorkflowState.readText(eng1.privateStore().manifestFile());
+            int backupDirCountBefore = countBackupDirs(new File(env.sharedRoot));
+
+            // 写入前 2 个分区（boot_a, init_boot_a）后中断
+            final FlashEngine engInterrupt = env.newEngine();
+            env.ops.afterFlashHook = (dev) -> {
+                if ("/dev/block/by-name/init_boot_a".equals(dev)) {
+                    engInterrupt.requestStop();
+                }
+            };
+            assertFalse(engInterrupt.runStepFlash(), "interrupted flash should return false");
+            env.ops.afterFlashHook = null;
+
+            // 重建引擎，验证 UI 状态将 ①~④ 与 ⑥ 全部禁用，仅允许 ⑤ 恢复
+            FlashEngine eng2 = env.newEngine();
+            FlashEngine.UiState st = eng2.computeUiState();
+            assertTrue(st.flashIncomplete, "flashIncomplete must be true");
+            assertFalse(st.enabled[0], "step 1 MUST be disabled while flash incomplete");
+            assertFalse(st.enabled[1], "step 2 MUST be disabled while flash incomplete");
+            assertFalse(st.enabled[2], "step 3 MUST be disabled while flash incomplete");
+            assertFalse(st.enabled[3], "step 4 MUST be disabled while flash incomplete");
+            assertTrue(st.enabled[4], "step 5 recovery MUST stay enabled");
+            assertFalse(st.enabled[5], "step 6 reboot MUST stay disabled");
+
+            // 引擎入口强制拦截 ①~④，不得删除原清单、不得产生污染的原厂备份
+            assertFalse(eng2.runStepBackup(), "step 1 must be rejected at engine entry");
+            assertFalse(eng2.runStepCheckPatch(), "step 2 must be rejected at engine entry");
+            assertFalse(eng2.runStepSign(), "step 3 must be rejected at engine entry");
+            assertFalse(eng2.runStepBackupSigned(), "step 4 must be rejected at engine entry");
+            expectThrows(() -> eng2.privateStore().clearMarkersFrom(1),
+                    "PrivateStore.clearMarkersFrom(1) must throw during incomplete flash");
+
+            assertEquals(origManifestText, WorkflowState.readText(eng2.privateStore().manifestFile()),
+                    "signed_manifest.txt must remain intact after rejected step 1..4");
+            assertEquals(backupDirCountBefore, countBackupDirs(new File(env.sharedRoot)),
+                    "no contaminated stock backup dir should be created");
+
+            // 原恢复材料完整保留，⑤ 仍可完整续刷并解锁重启
+            env.ops.flashOrderLog.clear();
+            assertTrue(eng2.runStepFlash(), "step 5 recovery must still succeed after rejected step 1..4");
+            assertEquals(6, env.ops.flashOrderLog.size(), "remaining 6 partitions flushed in recovery");
+            FlashEngine.UiState doneState = eng2.computeUiState();
+            assertFalse(doneState.flashIncomplete, "flashIncomplete cleared");
+            assertTrue(doneState.done[4] && doneState.enabled[5], "reboot unlocked after recovery");
+        } finally {
+            env.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 9: ⑤ 正在写入时模拟重建 Activity（第二个 FlashEngine 实例），证明并发任务被彻底拦截
+    // =========================================================================
+    private static void testMidFlashRecreationBlocksConcurrentEngine(AvbKey stockKey) throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine setup = env.newEngine();
+            assertTrue(setup.runStepBackup(), "step 1");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(setup.runStepCheckPatch(), "step 2");
+            assertTrue(setup.runStepSign(), "step 3");
+            assertTrue(setup.runStepBackupSigned(), "step 4");
+
+            final CountDownLatch midWriteEntered = new CountDownLatch(1);
+            final CountDownLatch allowContinue = new CountDownLatch(1);
+            final AtomicBoolean firstFlashOk = new AtomicBoolean(false);
+            final FlashEngine eng1 = env.newEngine();
+
+            env.ops.flashOrderLog.clear();
+            env.ops.afterFlashHook = (dev) -> {
+                if ("/dev/block/by-name/boot_a".equals(dev)) {
+                    midWriteEntered.countDown();
+                    try {
+                        allowContinue.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            };
+
+            Thread t1 = new Thread(() -> {
+                try {
+                    firstFlashOk.set(eng1.runStepFlash());
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }, "test-flash-1");
+            t1.start();
+
+            assertTrue(midWriteEntered.await(10, TimeUnit.SECONDS), "first flash should reach mid-write");
+
+            // 模拟 Activity 重建：构造第二个独立 FlashEngine 实例指向同一私有目录
+            FlashEngine eng2 = env.newEngine();
+            assertTrue(eng2.isOperationRunning(), "second instance must observe running operation");
+            FlashEngine.UiState midUi = eng2.computeUiState();
+            assertTrue(midUi.operationRunning, "UiState.operationRunning must be true");
+            for (int i = 0; i < 6; i++) {
+                assertFalse(midUi.enabled[i], "button " + i + " must be disabled while operation running");
+            }
+
+            // 第二个实例绝不能启动刷写、备份、检查、重新签名或重启
+            assertFalse(eng2.runStepFlash(), "second instance MUST NOT start concurrent flash");
+            assertFalse(eng2.runStepBackup(), "second instance MUST NOT start concurrent backup");
+            assertFalse(eng2.runStepCheckPatch(), "second instance MUST NOT start concurrent patch check");
+            assertFalse(eng2.runStepSign(), "second instance MUST NOT start concurrent sign");
+            assertFalse(eng2.runStepBackupSigned(), "second instance MUST NOT start concurrent backup-signed");
+            assertFalse(eng2.runStepReboot(), "second instance MUST NOT start concurrent reboot");
+
+            // 放行第一个刷写任务，验证其完整收尾且总写入次数严格为 8（零并发写交错）
+            allowContinue.countDown();
+            t1.join(15000);
+            env.ops.afterFlashHook = null;
+
+            assertTrue(firstFlashOk.get(), "first flash should finish cleanly");
+            assertEquals(8, env.ops.flashOrderLog.size(), "strictly 8 partition writes with zero overlap");
+            assertFalse(eng2.isOperationRunning(), "operation lock must be released after finish");
+            assertTrue(eng2.computeUiState().done[4], "final state should be completed");
+        } finally {
+            env.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 10: 刷写日志原子替换故障注入（替换前后终止，均至少可读完整旧记录或完整新记录）
+    // =========================================================================
+    private static void testFlashJournalAtomicReplaceFaultInjection(AvbKey stockKey) throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine eng = env.newEngine();
+            assertTrue(eng.runStepBackup(), "step 1");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng.runStepCheckPatch(), "step 2");
+            assertTrue(eng.runStepSign(), "step 3");
+
+            WorkflowState.PrivateStore store = eng.privateStore();
+            WorkflowState.SignedManifest manifest = store.readSignedManifest();
+
+            // 写入完整旧记录（boot=VERIFIED, 其余 PENDING）
+            WorkflowState.FlashJournal oldJournal = WorkflowState.FlashJournal.createNew(manifest);
+            oldJournal.status = WorkflowState.TxStatus.INTERRUPTED;
+            oldJournal.partStatus.put("boot", WorkflowState.PartStatus.VERIFIED);
+            oldJournal.verifiedSha256.put("boot", manifest.parts.get("boot").sha256);
+            store.writeFlashJournal(oldJournal);
+
+            // 构造新记录（boot=VERIFIED, init_boot=WRITING）
+            WorkflowState.FlashJournal newJournal = WorkflowState.FlashJournal.createNew(manifest);
+            newJournal.status = WorkflowState.TxStatus.IN_PROGRESS;
+            newJournal.partStatus.put("boot", WorkflowState.PartStatus.VERIFIED);
+            newJournal.verifiedSha256.put("boot", manifest.parts.get("boot").sha256);
+            newJournal.partStatus.put("init_boot", WorkflowState.PartStatus.WRITING);
+
+            // 故障点 A：临时文件已落盘同步，但在原子替换前进程崩溃
+            final AtomicBoolean oldStillPresentBeforeMove = new AtomicBoolean(false);
+            WorkflowState.atomicWriteHook = new WorkflowState.AtomicWriteHook() {
+                @Override
+                public void beforeAtomicMove(File tmp, File dst) throws IOException {
+                    oldStillPresentBeforeMove.set(dst.isFile() && tmp.isFile());
+                    throw new IOException("simulated crash right before atomic move");
+                }
+
+                @Override
+                public void afterAtomicMove(File dst) {
+                }
+            };
+            boolean threwBefore = false;
+            try {
+                store.writeFlashJournal(newJournal);
+            } catch (IOException expected) {
+                threwBefore = true;
+            } finally {
+                WorkflowState.atomicWriteHook = null;
+            }
+            assertTrue(threwBefore, "should simulate crash before atomic move");
+            assertTrue(oldStillPresentBeforeMove.get(),
+                    "old dst file MUST NEVER be deleted before atomic move");
+
+            WorkflowState.FlashJournal readAfterCrashBefore = store.readFlashJournal();
+            assertTrue(readAfterCrashBefore != null && readAfterCrashBefore.isIncomplete(),
+                    "must read complete old journal after crash before move");
+            assertEquals(WorkflowState.PartStatus.VERIFIED, readAfterCrashBefore.partStatus.get("boot"),
+                    "old record boot=VERIFIED intact");
+            assertEquals(WorkflowState.PartStatus.PENDING, readAfterCrashBefore.partStatus.get("init_boot"),
+                    "old record init_boot=PENDING intact");
+
+            // 故障点 B：原子替换刚完成即崩溃
+            WorkflowState.atomicWriteHook = new WorkflowState.AtomicWriteHook() {
+                @Override
+                public void beforeAtomicMove(File tmp, File dst) {
+                }
+
+                @Override
+                public void afterAtomicMove(File dst) throws IOException {
+                    throw new IOException("simulated crash right after atomic move");
+                }
+            };
+            boolean threwAfter = false;
+            try {
+                store.writeFlashJournal(newJournal);
+            } catch (IOException expected) {
+                threwAfter = true;
+            } finally {
+                WorkflowState.atomicWriteHook = null;
+            }
+            assertTrue(threwAfter, "should simulate crash after atomic move");
+
+            WorkflowState.FlashJournal readAfterCrashAfter = store.readFlashJournal();
+            assertTrue(readAfterCrashAfter != null && readAfterCrashAfter.isIncomplete(),
+                    "must read complete new journal after crash after move");
+            assertEquals(WorkflowState.PartStatus.VERIFIED, readAfterCrashAfter.partStatus.get("boot"),
+                    "new record boot=VERIFIED intact");
+            assertEquals(WorkflowState.PartStatus.WRITING, readAfterCrashAfter.partStatus.get("init_boot"),
+                    "new record init_boot=WRITING intact");
+
+            // 故障点 C：残留损坏的 .tmp 不影响读取主日志文件
+            File orphanTmp = new File(store.stateDir, "flash_journal.txt.tmp");
+            FileOutputStream fos = new FileOutputStream(orphanTmp);
+            fos.write("CORRUPT_TRUNCATED".getBytes(StandardCharsets.UTF_8));
+            fos.close();
+            WorkflowState.FlashJournal readWithCorruptTmp = store.readFlashJournal();
+            assertTrue(readWithCorruptTmp != null && readWithCorruptTmp.isIncomplete(),
+                    "corrupt leftover .tmp must not affect persisted journal");
+        } finally {
+            WorkflowState.atomicWriteHook = null;
+            env.cleanup();
+        }
+    }
+
+    private static int countBackupDirs(File sharedRoot) {
+        File[] list = sharedRoot.listFiles();
+        if (list == null) return 0;
+        int n = 0;
+        for (File f : list) {
+            if (f.isDirectory() && f.getName().startsWith("backup_")) n++;
+        }
+        return n;
     }
 
     // =========================================================================

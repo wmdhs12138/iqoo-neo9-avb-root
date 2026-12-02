@@ -5,7 +5,12 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -447,6 +452,10 @@ public final class WorkflowState {
             return new File(stateDir, "flash_journal.txt");
         }
 
+        public File operationLockFile() {
+            return new File(stateDir, "operation.lock");
+        }
+
         public File stagedImageFile(String part) {
             return new File(stagedSignedDir, part + ".img");
         }
@@ -466,6 +475,12 @@ public final class WorkflowState {
         }
 
         public void clearMarkersFrom(int fromStep) {
+            if (fromStep <= 4) {
+                FlashJournal j = readFlashJournal();
+                if (j != null && j.isIncomplete()) {
+                    throw new IllegalStateException("存在未完成的刷写事务，禁止清理步骤 " + fromStep + " 的恢复清单与标记");
+                }
+            }
             for (int i = fromStep; i <= 5; i++) {
                 File f = markerFile("s" + i + "_ok");
                 if (f.exists()) f.delete();
@@ -504,6 +519,15 @@ public final class WorkflowState {
 
     // ------------------------------------------------------------ 通用文件/哈希工具
 
+    /** 仅用于故障注入测试：在原子替换前后插入断点，验证进程终止时不丢旧/新记录 */
+    interface AtomicWriteHook {
+        void beforeAtomicMove(File tmp, File dst) throws IOException;
+
+        void afterAtomicMove(File dst) throws IOException;
+    }
+
+    static volatile AtomicWriteHook atomicWriteHook = null;
+
     public static void writeTextAtomic(File dst, String content) throws IOException {
         writeBytesAtomic(dst, content.getBytes(StandardCharsets.UTF_8));
     }
@@ -522,12 +546,36 @@ public final class WorkflowState {
         } finally {
             fos.close();
         }
-        if (dst.exists() && !dst.delete()) {
-            // Unix renameTo 支持原子覆盖，即使 delete 失败也尝试直接 renameTo
+        AtomicWriteHook hook = atomicWriteHook;
+        if (hook != null) {
+            hook.beforeAtomicMove(tmp, dst);
         }
-        if (!tmp.renameTo(dst)) {
-            tmp.delete();
-            throw new IOException("原子替换文件失败: " + dst.getAbsolutePath());
+        // 严禁先 delete(dst) 再 rename：直接通过 POSIX 原子替换覆盖旧文件，消除丢失窗口
+        try {
+            Files.move(tmp.toPath(), dst.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tmp.toPath(), dst.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING);
+        }
+        if (parent != null) {
+            syncDirBestEffort(parent);
+        }
+        if (hook != null) {
+            hook.afterAtomicMove(dst);
+        }
+    }
+
+    private static void syncDirBestEffort(File dir) {
+        try {
+            FileChannel ch = FileChannel.open(dir.toPath(), StandardOpenOption.READ);
+            try {
+                ch.force(true);
+            } finally {
+                ch.close();
+            }
+        } catch (Exception ignored) {
         }
     }
 

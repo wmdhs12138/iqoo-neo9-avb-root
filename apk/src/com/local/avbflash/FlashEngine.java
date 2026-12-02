@@ -4,6 +4,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
@@ -14,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * AVB 一键 Root 核心业务引擎（纯 Java，无 Android UI 依赖，可完整离线单测）。
@@ -48,12 +52,31 @@ public final class FlashEngine {
         public final boolean[] enabled = new boolean[6];
         public boolean flashIncomplete = false;
         public String flashSummary = "";
+        public boolean operationRunning = false;
+        public String activeOperation = "";
         public WorkflowState.DeviceIdentity liveIdentity;
         public String envWarning = "";
     }
 
+    private static final class ActiveRun {
+        final FlashEngine owner;
+        final String operationName;
+        volatile FileChannel lockChannel;
+        volatile FileLock fileLock;
+
+        ActiveRun(FlashEngine owner, String operationName) {
+            this.owner = owner;
+            this.operationName = operationName;
+        }
+    }
+
+    /** 跨 Activity / 跨 FlashEngine 实例的操作互斥表（按私有目录规范路径唯一） */
+    private static final ConcurrentHashMap<String, ActiveRun> ACTIVE_RUNS =
+            new ConcurrentHashMap<String, ActiveRun>();
+
     private final DeviceOps ops;
     private final WorkflowState.PrivateStore store;
+    private final String privateRootKey;
     private final File cacheDir;
     private final UiCallbacks ui;
 
@@ -77,6 +100,7 @@ public final class FlashEngine {
                        String sharedBase, String downloadDir, UiCallbacks ui) {
         this.ops = ops;
         this.store = new WorkflowState.PrivateStore(privateRoot);
+        this.privateRootKey = canonicalKey(privateRoot);
         this.cacheDir = cacheDir;
         this.ui = ui;
         this.sharedBase = sharedBase;
@@ -119,7 +143,12 @@ public final class FlashEngine {
 
     public void requestStop() {
         this.abort = true;
-        if (inActiveFlashWrite) {
+        ActiveRun active = ACTIVE_RUNS.get(privateRootKey);
+        if (active != null && active.owner != this) {
+            active.owner.abort = true;
+        }
+        boolean writing = inActiveFlashWrite || (active != null && active.owner.inActiveFlashWrite);
+        if (writing) {
             ui.log("⚠ 已请求停止：当前分区写完后会立即中止。中断后请勿重启，必须重跑 ⑤ 恢复整套一致！");
         } else {
             ui.log("已请求停止（当前步骤安全点中断）");
@@ -127,7 +156,94 @@ public final class FlashEngine {
     }
 
     public boolean isInActiveFlashWrite() {
-        return inActiveFlashWrite;
+        ActiveRun active = ACTIVE_RUNS.get(privateRootKey);
+        return inActiveFlashWrite || (active != null && active.owner.inActiveFlashWrite);
+    }
+
+    public boolean isOperationRunning() {
+        return ACTIVE_RUNS.containsKey(privateRootKey);
+    }
+
+    public String activeOperationName() {
+        ActiveRun active = ACTIVE_RUNS.get(privateRootKey);
+        return active == null ? "" : active.operationName;
+    }
+
+    private ActiveRun tryAcquireOperation(String opName) {
+        ActiveRun candidate = new ActiveRun(this, opName);
+        ActiveRun existing = ACTIVE_RUNS.putIfAbsent(privateRootKey, candidate);
+        if (existing != null) {
+            ui.log("✗ 已有正在进行的任务（" + existing.operationName
+                    + "），拒绝并发启动「" + opName + "」");
+            return null;
+        }
+        try {
+            store.ensureDirs();
+            File lockFile = store.operationLockFile();
+            RandomAccessFile raf = new RandomAccessFile(lockFile, "rw");
+            FileChannel ch = raf.getChannel();
+            FileLock fl;
+            try {
+                fl = ch.tryLock();
+            } catch (OverlappingFileLockException e) {
+                fl = null;
+            }
+            if (fl == null) {
+                try {
+                    ch.close();
+                } catch (Exception ignored) {
+                }
+                ACTIVE_RUNS.remove(privateRootKey, candidate);
+                ui.log("✗ 已有其他实例持有操作锁，拒绝并发启动「" + opName + "」");
+                return null;
+            }
+            candidate.lockChannel = ch;
+            candidate.fileLock = fl;
+            return candidate;
+        } catch (Exception e) {
+            ACTIVE_RUNS.remove(privateRootKey, candidate);
+            ui.log("✗ 获取操作互斥锁失败: " + e);
+            return null;
+        }
+    }
+
+    private void releaseOperation(ActiveRun run) {
+        if (run == null) return;
+        try {
+            if (run.fileLock != null) {
+                try {
+                    run.fileLock.release();
+                } catch (Exception ignored) {
+                }
+            }
+            if (run.lockChannel != null) {
+                try {
+                    run.lockChannel.close();
+                } catch (Exception ignored) {
+                }
+            }
+        } finally {
+            ACTIVE_RUNS.remove(privateRootKey, run);
+        }
+    }
+
+    private boolean rejectIfFlashIncomplete(String stepLabel) {
+        WorkflowState.FlashJournal j = store.readFlashJournal();
+        if (j != null && j.isIncomplete()) {
+            ui.log("✗ 存在未完成的刷写事务，已禁止执行「" + stepLabel + "」，以保护恢复清单与私有镜像！");
+            ui.log(j.summaryText());
+            ui.log("  请直接执行「⑤ 刷入」完成续刷并确认 8 个分区全部一致。");
+            return true;
+        }
+        return false;
+    }
+
+    private static String canonicalKey(File dir) {
+        try {
+            return dir.getCanonicalPath();
+        } catch (Exception e) {
+            return dir.getAbsolutePath();
+        }
     }
 
     // ------------------------------------------------------------ 分区寻址（无默认槽位）
@@ -226,23 +342,52 @@ public final class FlashEngine {
             st.done[4] = true;
         }
 
-        st.enabled[0] = true;
-        st.enabled[1] = st.done[0];
-        st.enabled[2] = st.done[1];
-        st.enabled[3] = st.done[2];
-        st.enabled[4] = st.done[3] || (st.flashIncomplete && st.done[2]);
-        st.enabled[5] = st.done[4] && !st.flashIncomplete;
+        ActiveRun active = ACTIVE_RUNS.get(privateRootKey);
+        if (active != null) {
+            st.operationRunning = true;
+            st.activeOperation = active.operationName;
+        }
+
+        if (st.operationRunning) {
+            for (int i = 0; i < 6; i++) st.enabled[i] = false;
+        } else if (st.flashIncomplete) {
+            // 存在未完成刷写时，严格拦截 ①~④ 与 ⑥，保留原清单与私有镜像，仅允许 ⑤ 恢复续刷
+            st.enabled[0] = false;
+            st.enabled[1] = false;
+            st.enabled[2] = false;
+            st.enabled[3] = false;
+            st.enabled[4] = (manifest != null);
+            st.enabled[5] = false;
+        } else {
+            st.enabled[0] = true;
+            st.enabled[1] = st.done[0];
+            st.enabled[2] = st.done[1];
+            st.enabled[3] = st.done[2];
+            st.enabled[4] = st.done[3];
+            st.enabled[5] = st.done[4];
+        }
         return st;
     }
 
     public boolean canReboot() {
         UiState st = computeUiState();
-        return st.done[4] && !st.flashIncomplete && st.enabled[5];
+        return st.done[4] && !st.flashIncomplete && !st.operationRunning;
     }
 
     // ------------------------------------------------------------ ① 备份原厂镜像
 
     public boolean runStepBackup() throws Exception {
+        ActiveRun run = tryAcquireOperation("① 备份原厂镜像");
+        if (run == null) return false;
+        try {
+            if (rejectIfFlashIncomplete("① 备份原厂镜像")) return false;
+            return runStepBackupLocked();
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runStepBackupLocked() throws Exception {
         clearAbort();
         if (!ui.confirmCountdown("① 备份原厂镜像 · 这一步会做什么", buildBackupText(), "开始备份")) {
             ui.log("已取消，未做任何改动");
@@ -431,6 +576,17 @@ public final class FlashEngine {
     // ------------------------------------------------------------ ② 检查补丁
 
     public boolean runStepCheckPatch() throws Exception {
+        ActiveRun run = tryAcquireOperation("② 检查修补后的 init_boot");
+        if (run == null) return false;
+        try {
+            if (rejectIfFlashIncomplete("② 检查修补后的 init_boot")) return false;
+            return runStepCheckPatchLocked();
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runStepCheckPatchLocked() throws Exception {
         clearAbort();
         WorkflowState.DeviceIdentity live = verifyLiveMatchesStep1();
         if (live == null) return false;
@@ -559,6 +715,17 @@ public final class FlashEngine {
     // ------------------------------------------------------------ ③ 生成签名文件
 
     public boolean runStepSign() throws Exception {
+        ActiveRun run = tryAcquireOperation("③ 生成签名文件");
+        if (run == null) return false;
+        try {
+            if (rejectIfFlashIncomplete("③ 生成签名文件")) return false;
+            return runStepSignLocked();
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runStepSignLocked() throws Exception {
         clearAbort();
         if (!ops.isRoot()) {
             ui.log("✗ 没有 root 权限");
@@ -926,6 +1093,17 @@ public final class FlashEngine {
                     + "   刷入后重启要清 data，手机内的内容会被全部删除。\n";
 
     public boolean runStepBackupSigned() throws Exception {
+        ActiveRun run = tryAcquireOperation("④ 全签名备份镜像");
+        if (run == null) return false;
+        try {
+            if (rejectIfFlashIncomplete("④ 全签名备份镜像")) return false;
+            return runStepBackupSignedLocked();
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runStepBackupSignedLocked() throws Exception {
         clearAbort();
         ui.log("========== ④ 全签名备份镜像 ==========");
         if (!ops.isRoot()) {
@@ -1108,6 +1286,16 @@ public final class FlashEngine {
     // ------------------------------------------------------------ ⑤ 刷入
 
     public boolean runStepFlash() throws Exception {
+        ActiveRun run = tryAcquireOperation("⑤ 刷入");
+        if (run == null) return false;
+        try {
+            return runStepFlashLocked();
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runStepFlashLocked() throws Exception {
         clearAbort();
         inActiveFlashWrite = false;
         ui.log("========== ⑤ 刷入（安全预检查）==========");
@@ -1312,7 +1500,18 @@ public final class FlashEngine {
     // ------------------------------------------------------------ ⑥ 重启
 
     public boolean runStepReboot() throws Exception {
-        if (!canReboot()) {
+        ActiveRun run = tryAcquireOperation("⑥ 重启");
+        if (run == null) return false;
+        try {
+            return runStepRebootLocked();
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runStepRebootLocked() throws Exception {
+        UiState st = computeUiState();
+        if (!st.done[4] || st.flashIncomplete) {
             WorkflowState.FlashJournal j = store.readFlashJournal();
             ui.log("✗ 当前禁止重启：8 个分区尚未全部刷写并验证一致！");
             if (j != null && j.isIncomplete()) {
