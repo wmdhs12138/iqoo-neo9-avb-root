@@ -1,7 +1,6 @@
 # iQOO Neo 9（PD2338）AVB 一键 Root
 
-在 **Bootloader 保持锁定**的前提下，用「自定义 AVB 密钥」让手机启动自签名镜像，并在其上做持久 Root。
-全程不需要电脑、不需要 fastboot、不需要解锁 BL——所有签名与刷写都在手机 App 内完成。
+> 基于 Android Verified Boot 用户自定义信任根机制，适配 iQOO Neo9（PD2338）特定固件通过 `devinfo` 持久化并信任用户公钥的实现，提供在 **Bootloader 保持锁定**状态下全链自签名、校验与刷写工具（可在此基础上实现持久 Root；全程手机端完成，无需电脑、fastboot 或解锁 BL）。
 
 ![status](https://img.shields.io/badge/BL-locked-blue) ![state](https://img.shields.io/badge/verifiedboot-yellow-yellow) ![api](https://img.shields.io/badge/Android-14-green)
 
@@ -33,12 +32,12 @@
 
 | 步骤 | 做什么 |
 |---|---|
-| ① 备份原厂镜像 | devinfo + 7 个链式分区 → `/sdcard/AVBRoot/backup_<时间>/`，并导出 `init_boot_raw.img` |
-| ② 检查修补后的 init_boot | 校验你用 KernelSU 打好的补丁（大小 / MD5 / 镜像头） |
-| ③ 生成签名文件 | 生成 RSA-2048 密钥并全链重签，弹框强调**备份私钥** |
-| ④ 全签名备份镜像 | 把 `keys/ + signed/` 打一份整包备份，便于复制到手机之外 |
-| ⑤ 刷入（危险） | 10 秒倒计时确认 → 逐个写入并回读 MD5 校验 |
-| ⑥ 重启 | 首次换 key 会要求清 data |
+| ① 备份原厂镜像 | 校验机型/版本/槽位并记录至私有状态，导出 devinfo + 7 个链式分区与 `init_boot_raw.img` |
+| ② 检查修补后的 init_boot | 校验你用 KernelSU 打好的补丁（大小 / SHA-256 / 镜像头）并暂存私有副本 |
+| ③ 生成签名文件 | 显式生成/复用 RSA-2048 密钥、全链重签并保存私有 SHA-256 清单与副本，提醒**备份私钥** |
+| ④ 全签名备份镜像 | 核对私钥与镜像公钥一致后，整包备份 `keys/ + signed/ + manifest + README` 并全量回读校验 |
+| ⑤ 刷入（危险） | 10 秒倒计时确认 → 先 7 个槽位分区后 `devinfo`，从私有副本写入并对照私有清单回读 SHA-256 |
+| ⑥ 重启 | 全部 8 个分区验证一致后解锁；首次换 key 会要求清 data |
 
 **严格顺序**：前一步没完成，下一步按钮是灰的。
 
