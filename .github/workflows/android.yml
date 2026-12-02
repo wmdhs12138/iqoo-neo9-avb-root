@@ -117,6 +117,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: apk/AVB-Flash-*.apk
+          make_latest: true
           generate_release_notes: true
           body: |
             AVB 一键 Root（iQOO Neo 9 / PD2338）
@@ -125,3 +126,16 @@ jobs:
             - `AVB-Flash-release.apk`：发布签名（由仓库 Secrets 提供密钥；未配置时为 `-testkey`）
 
             使用前请先阅读 `apk/README.md`。
+
+      - name: Prune older releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_TAG: ${{ github.ref_name }}
+        run: |
+          gh release list --limit 100 --json tagName -q '.[].tagName' | while IFS= read -r tag; do
+            if [ -n "$tag" ] && [ "$tag" != "$CURRENT_TAG" ]; then
+              echo "删除旧版本 Release 及 tag: $tag"
+              gh release delete "$tag" --yes --cleanup-tag
+            fi
+          done
