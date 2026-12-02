@@ -1,0 +1,6 @@
+id=vivo_ota_blocker
+name=vivo/iQOO OTA Blocker (PD2338)
+version=1.0
+versionCode=1
+author=local
+description=禁用 vivo/iQOO 系统 OTA（com.bbk.updater、com.vivo.cota）与 A/B update_engine 后台升级，防止系统更新覆盖自定义 AVB 镜像。

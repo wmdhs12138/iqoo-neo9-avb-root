@@ -1,0 +1,49 @@
+# ==== 构建产物 ====
+apk/build/
+apk/testbuild/
+apk/*.apk
+apk/*.keystore
+apk/*.jks
+apk/payload/
+apk/testout/
+apk/testout2/
+apk/ci-*.keystore
+
+# ==== 大文件 / 固件 / 镜像 ====
+*.apk
+*.zip
+*.img
+*.bin
+*.efi
+*.pem
+avbroot-*/
+backups/
+signed/
+extracted/
+PD2338B_*/
+
+# 允许提交这两个小模块包
+!modules/vivo_ota_blocker.zip
+!modules/oem_unlock_force.zip
+
+# ==== 分析中间产物 ====
+analysis/*.txt
+analysis/chain_digest/
+analysis/orig_ramdisk_files/
+analysis/orig_unpack/
+analysis/patched_ramdisk_files/
+analysis/patched_unpack/
+
+# ==== 工具二进制 ====
+modules/magiskpolicy
+modules/magisk_test.apk
+modules/oem_power_guard/bin/
+modules/oem_power_guard.zip
+
+# ==== 杂项 ====
+*.log
+.DS_Store
+Thumbs.db
+
+# apksigner 生成的签名文件
+*.idsig

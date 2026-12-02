@@ -1,0 +1,6 @@
+id=oem_power_guard
+name=OEM Power Guard (PD2338)
+version=1.0
+versionCode=1
+author=local
+description=仅当开发者选项“OEM 解锁”打开时才允许关机/重启；关闭时用 SELinux 禁止 system_server/adbd/shell/init 的 sys_boot，软件层面无法关机重启（长按电源硬重启仍可用）。
