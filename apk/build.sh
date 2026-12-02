@@ -88,15 +88,15 @@ else
   KS_PASS="android"
   ALIAS="avbflash"
   KEY_PASS="android"
-  SUFFIX="-testkey"
+  if [ "$MODE" = "release" ]; then
+    SUFFIX="-testkey"
+    echo "⚠ 未提供 KEYSTORE_FILE，release 包将用 CI 临时密钥签名（不可用于长期更新）" >&2
+  fi
   if [ ! -f "$KS" ]; then
     echo "   生成 CI 临时密钥：$KS"
     keytool -genkeypair -keystore "$KS" -alias "$ALIAS" \
       -keyalg RSA -keysize 2048 -validity 10000 \
       -storepass "$KS_PASS" -keypass "$KEY_PASS" -dname "CN=avbflash" >/dev/null 2>&1
-  fi
-  if [ "$MODE" = "release" ]; then
-    echo "⚠ 未提供 KEYSTORE_FILE，release 包将用 CI 临时密钥签名（不可用于长期更新）" >&2
   fi
 fi
 
