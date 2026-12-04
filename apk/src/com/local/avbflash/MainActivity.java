@@ -1115,9 +1115,21 @@ public class MainActivity extends Activity {
                     g.latch.countDown();
                     return;
                 }
+                TextView tv = new TextView(MainActivity.this);
+                tv.setText(message);
+                tv.setTextSize(13f);
+                tv.setTextColor(C_TEXT_PRIMARY);
+                tv.setLineSpacing(dp(3), 1f);
+                tv.setPadding(dp(20), dp(12), dp(20), dp(6));
+                ScrollView sv = new ScrollView(MainActivity.this);
+                sv.addView(tv);
+                int maxH = getResources().getDisplayMetrics().heightPixels * 58 / 100;
+                sv.setLayoutParams(new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, maxH));
+
                 AlertDialog d = new AlertDialog.Builder(MainActivity.this)
                         .setTitle(title)
-                        .setMessage(message)
+                        .setView(sv)
                         .setCancelable(false)
                         .setPositiveButton("立即重启", new DialogInterface.OnClickListener() {
                             @Override

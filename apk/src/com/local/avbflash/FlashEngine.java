@@ -1757,10 +1757,16 @@ public final class FlashEngine {
             ui.log("  请重新执行「⑤ 刷入并验证」完成整套写入与校验后再重启。");
             return false;
         }
-        String msg = "确认 8 个分区均已验证一致。\n\n"
-                + "首次刷入新 key 后重启，会进入 recovery 并要求清空 data。\n"
-                + "清 data 会删除手机内的 " + keysDir + " 和 " + signedDir + "。";
-        if (!ui.confirmReboot("确认重启？", msg)) {
+        String msg = "✓ 8 个分区均已写入并完成 avbroot 真机校验。\n\n"
+                + "【首次换 Key 重启后的正常现象（不要慌）】\n"
+                + "1. 开机第一屏会出现黄色感叹号 / 黄字警告，说明 Bootloader 已接受你的自定义公钥；\n"
+                + "2. 手机大概会自动重启 2～3 次，然后进入「设备或系统受损」界面（有 修复 / 清除 / 关机 选项）；\n"
+                + "3. 请在该界面点击「清除」（清空 data），切勿点「修复」（修复会覆写回原厂分区）；\n"
+                + "4. 清除完成后手机会再重启一次（闪过黄字），随后即可正常进入系统。（以后同 Key 重刷不会再清 data）\n\n"
+                + "【为什么会这样（原理）】\n"
+                + "TEE / KeyMint 会把 /data 的加密密钥与 AVB 信任根公钥绑定。首次从原厂公钥换成你的自定义公钥后，KeyMint 检测到信任根变更而拒绝解密旧 /data，连续启动失败 2～3 次后自动进入恢复界面要求清 data；清空后系统会用新公钥重新生成并绑定密钥。\n\n"
+                + "⚠ 清 data 会删除手机内的 " + keysDir + " 与 " + signedDir + "，请确认私钥与刷写包已备份到手机之外！";
+        if (!ui.confirmReboot("⑥ 确认重启 · 重要提示", msg)) {
             return false;
         }
         ui.log("重启中…");
