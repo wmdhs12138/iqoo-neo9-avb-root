@@ -160,6 +160,8 @@ public final class FlashEngineTest {
                 () -> testFullChainSameKeyDifferentKeyAndBrokenChain(stockKey));
         runTest("19. 刷写分阶段回报：dd 成功但 sync/setro 失败必须上报失败、记录各阶段并阻断后续分区",
                 () -> testPostDdSyncAndSetRoFailuresReportedAndStopFlash(stockKey));
+        runTest("20. ③ 导入外部私钥：有效 RSA-2048 可端到端刷写；加密/非法私钥拒绝且保留原有密钥",
+                () -> testImportExternalKeyValidationAndEndToEnd(stockKey));
 
         System.out.println("\n==========================================");
         System.out.println("ALL " + passed + " REGRESSION TESTS PASSED ✔");
@@ -1351,6 +1353,45 @@ public final class FlashEngineTest {
             assertFalse(eng.computeUiState().enabled[4], "step 5 must remain disabled");
         } finally {
             badLenEnv.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 20: ③ 导入外部私钥（合法 RSA-2048 PEM 端到端通过 + 非法/加密私钥拦截不覆盖）
+    // =========================================================================
+    private static void testImportExternalKeyValidationAndEndToEnd(TestKey stockKey) throws Exception {
+        Env env = createEnv("_b", stockKey);
+        try {
+            FlashEngine eng = env.newEngine();
+            assertTrue(eng.runStepBackup(), "step 1");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng.runStepCheckPatch(), "step 2");
+
+            TestKey externalKey = TestKey.generate();
+            assertTrue(eng.runStepImportKey(externalKey.pem), "importing valid RSA-2048 PKCS#8 PEM must succeed");
+
+            FlashEngine.UiState st = eng.computeUiState();
+            assertTrue(st.done[2] && st.enabled[3], "step 3 done & step 4 enabled after key import");
+            String expectedFp = WorkflowState.sha256Hex(externalKey.pkmd());
+            assertEquals(expectedFp, eng.privateStore().readMarker("s3_ok").get("fp_sha256"),
+                    "s3_ok fp must match imported key");
+
+            // 导入加密私钥或垃圾文本必须拒绝，且不能破坏已保存的 externalKey 与 s3_ok
+            assertFalse(eng.runStepImportKey("-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIE...\n-----END ENCRYPTED PRIVATE KEY-----\n"),
+                    "encrypted private key must be rejected");
+            assertFalse(eng.runStepImportKey("not a pem key"),
+                    "invalid text must be rejected");
+            assertEquals(externalKey.pem, env.ops.readSharedText(env.sharedRoot + "/keys/avb_private.pem"),
+                    "existing valid key must remain intact after rejected import");
+            assertEquals(expectedFp, eng.privateStore().readMarker("s3_ok").get("fp_sha256"),
+                    "s3_ok must remain intact after rejected import");
+
+            // 用导入的密钥跑通 ④ 与 ⑤（含 verify-device）
+            assertTrue(eng.runStepBuildSignedPackage(), "step 4 with imported key");
+            assertTrue(eng.runStepFlash(), "step 5 with imported key");
+            verifySlotWithAvbroot(env.ops, "_b", externalKey.pkmd());
+        } finally {
+            env.cleanup();
         }
     }
 

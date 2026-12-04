@@ -815,13 +815,25 @@ public final class FlashEngine {
         if (run == null) return false;
         try {
             if (rejectIfFlashIncomplete("③ 准备签名密钥")) return false;
-            return runStepPrepareKeyLocked();
+            return runStepPrepareKeyLocked(null);
         } finally {
             releaseOperation(run);
         }
     }
 
-    private boolean runStepPrepareKeyLocked() throws Exception {
+    /** ③ 导入外部无密码 PKCS#8 RSA-2048 PEM 私钥并完成编码、指纹记录与 s3_ok 提交 */
+    public boolean runStepImportKey(String importedPemText) throws Exception {
+        ActiveRun run = tryAcquireOperation("③ 导入签名密钥");
+        if (run == null) return false;
+        try {
+            if (rejectIfFlashIncomplete("③ 导入签名密钥")) return false;
+            return runStepPrepareKeyLocked(importedPemText);
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runStepPrepareKeyLocked(String importedPemText) throws Exception {
         clearAbort();
         if (!ops.isRoot()) {
             ui.log("✗ 没有 root 权限");
@@ -833,11 +845,21 @@ public final class FlashEngine {
         Map<String, String> s2 = verifyStep2MarkerAndPrivatePatch(bm);
         if (s2 == null) return false;
 
+        KeyMaterial prevalidatedImport = null;
+        if (importedPemText != null) {
+            prevalidatedImport = validateImportedKeyBeforeCommit(importedPemText);
+            if (prevalidatedImport == null) {
+                return false;
+            }
+        }
+
         // 清理 ③~⑤ 旧状态与任何遗留签名包，确保 ③ 完成后尚无可刷写包
         store.ensureDirs();
         store.clearMarkersFrom(3);
 
-        KeyMaterial key = loadOrGenerateKeyForStep3();
+        KeyMaterial key = (prevalidatedImport != null)
+                ? saveImportedKeyForStep3(prevalidatedImport)
+                : loadOrGenerateKeyForStep3();
         if (key == null) return false;
 
         byte[] pkmd = key.pkmd;
@@ -857,6 +879,64 @@ public final class FlashEngine {
         ui.log("✓ 密钥就绪并已通过签名/验签自检（指纹 " + fpShort + "）");
         ui.log("⚠ 此时尚未生成刷写包；请先将私钥备份到手机之外，再执行「④ 签名备份镜像并生成刷写包」");
         return true;
+    }
+
+    private KeyMaterial validateImportedKeyBeforeCommit(String importedPemText) {
+        ui.log("========== ③ 校验导入私钥 ==========");
+        if (importedPemText == null || importedPemText.trim().isEmpty()) {
+            ui.log("✗ 导入文件为空");
+            return null;
+        }
+        if (importedPemText.contains("ENCRYPTED PRIVATE KEY")) {
+            ui.log("✗ 暂不支持带密码的加密私钥（ENCRYPTED PRIVATE KEY），已保留原有状态未覆盖");
+            ui.log("  请先导出无密码 PKCS#8 PEM（可用 openssl pkcs8 -topk8 -nocrypt 转换）");
+            return null;
+        }
+        if (!importedPemText.contains("PRIVATE KEY")) {
+            ui.log("✗ 导入文件不是 PEM 私钥（缺少 PRIVATE KEY 头）");
+            return null;
+        }
+        try {
+            byte[] der = pemDecode(importedPemText);
+            AvbKey.validateRsa2048Pkcs8(der);
+            String normalizedPem = toPem(der);
+            byte[] pkmd = encodePublicKeyViaAvbroot(normalizedPem);
+            ui.log("✓ 导入私钥已通过 RSA-2048 PKCS#8 与原版 avbroot 编码校验");
+            return new KeyMaterial(normalizedPem, pkmd);
+        } catch (Exception e) {
+            ui.log("✗ 导入私钥校验失败（已保留原有密钥未覆盖）: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private KeyMaterial saveImportedKeyForStep3(KeyMaterial imported) throws Exception {
+        if (!ops.mkdirs(keysDir)) {
+            ui.log("✗ 无法创建密钥目录: " + keysDir);
+            return null;
+        }
+        String pemPath = keysDir + "/avb_private.pem";
+        if (!writeSharedTextVerified(pemPath, imported.pemText)) {
+            ui.log("✗ 写入导入私钥失败: " + pemPath);
+            return null;
+        }
+        String reloaded = ops.readSharedText(pemPath);
+        if (reloaded == null || !Arrays.equals(encodePublicKeyViaAvbroot(reloaded), imported.pkmd)) {
+            ui.log("✗ 导入私钥回读重加载核对失败");
+            return null;
+        }
+        String fpSha = WorkflowState.sha256Hex(imported.pkmd);
+        String fpShort = fpSha.substring(0, 12);
+        if (!writeSharedBytesVerified(keysDir + "/avb_pkmd.bin", imported.pkmd)) {
+            ui.log("✗ 保存 avb_pkmd.bin 失败");
+            return null;
+        }
+        if (!writeSharedTextVerified(keysDir + "/key_info.txt", buildKeyInfoText(fpShort, fpSha))) {
+            ui.log("✗ 保存 key_info.txt 失败");
+            return null;
+        }
+        ui.log("✓ 导入私钥已保存并回读核对通过: " + pemPath);
+        ui.log("公钥指纹(SHA-256): " + fpSha);
+        return imported;
     }
 
     /** 仅允许在 ③ 调用：存在有效 PEM 则复用，不存在则显式生成新密钥；PEM 损坏则中止 */
