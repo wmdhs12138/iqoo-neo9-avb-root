@@ -132,6 +132,9 @@ public interface DeviceOps {
     /** 从应用私有文件复制到共享存储路径 */
     OpResult copyPrivateToShared(File srcPrivateFile, String dstPath);
 
+    /** 在 root 下运行官方 avbroot avb verify-device -p <pkmdFile> 实机校验真实块分区 */
+    OpResult runAvbrootVerifyDevice(String avbrootBinaryPath, File pkmdFile);
+
     /** 重启设备 */
     OpResult reboot();
 

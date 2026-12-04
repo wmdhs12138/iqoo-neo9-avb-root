@@ -76,6 +76,8 @@ public final class Shell implements DeviceOps {
     private static final String CMD_COPY_OUT =
             "IFS= read -r dir && IFS= read -r s && IFS= read -r d && "
                     + "mkdir -p -- \"$dir\" 2>&1 && exec cp -f -- \"$s\" \"$d\" 2>&1";
+    private static final String CMD_AVBROOT_VERIFY_DEVICE =
+            "IFS= read -r bin && IFS= read -r pk && NO_COLOR=1 exec \"$bin\" avb verify-device -p \"$pk\" 2>&1";
     private static final String CMD_REBOOT = "exec reboot";
 
     public static final class R {
@@ -440,6 +442,14 @@ public final class Shell implements DeviceOps {
         int idx = dstPath.lastIndexOf('/');
         String dir = idx > 0 ? dstPath.substring(0, idx) : "/sdcard";
         R r = execFixed(CMD_COPY_OUT, dir, src, dstPath);
+        return r.ok() ? OpResult.success() : OpResult.failure(r.text());
+    }
+
+    @Override
+    public OpResult runAvbrootVerifyDevice(String avbrootBinaryPath, File pkmdFile) {
+        DeviceOps.requireSafeAbsolutePath(avbrootBinaryPath);
+        String pk = DeviceOps.requireSafeAbsolutePath(pkmdFile.getAbsolutePath());
+        R r = execFixed(CMD_AVBROOT_VERIFY_DEVICE, avbrootBinaryPath, pk);
         return r.ok() ? OpResult.success() : OpResult.failure(r.text());
     }
 

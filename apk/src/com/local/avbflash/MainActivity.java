@@ -66,7 +66,9 @@ public class MainActivity extends Activity {
 
         private Session(Context appContext) {
             File privateRoot = new File(appContext.getFilesDir(), "avbroot");
-            this.engine = new FlashEngine(new Shell(), privateRoot, appContext.getCacheDir(), this);
+            File avbrootBin = new File(appContext.getApplicationInfo().nativeLibraryDir, "libavbroot.so");
+            AvbBackend avb = new AvbrootCli(avbrootBin, appContext.getCacheDir());
+            this.engine = new FlashEngine(new Shell(), avb, privateRoot, appContext.getCacheDir(), this);
         }
 
         static synchronized Session get(Context context) {

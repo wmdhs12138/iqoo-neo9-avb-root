@@ -4,7 +4,8 @@
 
     <application
         android:label="AVB 一键 Root"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:extractNativeLibs="true">
 
         <activity
             android:name=".MainActivity"
@@ -17,4 +18,3 @@
         </activity>
     </application>
 </manifest>
-

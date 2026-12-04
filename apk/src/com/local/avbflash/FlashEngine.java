@@ -89,10 +89,21 @@ public final class FlashEngine {
             new ConcurrentHashMap<String, ActiveRun>();
 
     private final DeviceOps ops;
+    private final AvbBackend avb;
     private final WorkflowState.PrivateStore store;
     private final String privateRootKey;
     private final File cacheDir;
     private final UiCallbacks ui;
+
+    private static final class KeyMaterial {
+        final String pemText;
+        final byte[] pkmd;
+
+        KeyMaterial(String pemText, byte[] pkmd) {
+            this.pemText = pemText;
+            this.pkmd = pkmd;
+        }
+    }
 
     private final String sharedBase;
     private final String keysDir;
@@ -106,13 +117,17 @@ public final class FlashEngine {
     private volatile boolean abort = false;
     private volatile boolean inActiveFlashWrite = false;
 
-    public FlashEngine(DeviceOps ops, File privateRoot, File cacheDir, UiCallbacks ui) {
-        this(ops, privateRoot, cacheDir, DEFAULT_SHARED_BASE, DEFAULT_DOWNLOAD_DIR, ui);
+    public FlashEngine(DeviceOps ops, AvbBackend avb, File privateRoot, File cacheDir, UiCallbacks ui) {
+        this(ops, avb, privateRoot, cacheDir, DEFAULT_SHARED_BASE, DEFAULT_DOWNLOAD_DIR, ui);
     }
 
-    public FlashEngine(DeviceOps ops, File privateRoot, File cacheDir,
+    public FlashEngine(DeviceOps ops, AvbBackend avb, File privateRoot, File cacheDir,
                        String sharedBase, String downloadDir, UiCallbacks ui) {
+        if (avb == null) {
+            throw new IllegalArgumentException("AvbBackend 不能为空");
+        }
         this.ops = ops;
+        this.avb = avb;
         this.store = new WorkflowState.PrivateStore(privateRoot);
         this.privateRootKey = canonicalKey(privateRoot);
         this.cacheDir = cacheDir;
@@ -500,7 +515,7 @@ public final class FlashEngine {
             ui.log("  ✓ " + p + "  sha256=" + sha.substring(0, 16) + "…");
         }
 
-        if (!exportInitBootRaw(live)) return false;
+        if (!exportInitBootRaw(dir)) return false;
 
         String rawSha = ops.sha256File(rawFile);
         long rawSize = ops.fileSize(rawFile);
@@ -545,6 +560,12 @@ public final class FlashEngine {
             return null;
         }
         ui.log("root: uid=0");
+        try {
+            ui.log("AVB 引擎: " + avb.version());
+        } catch (Exception e) {
+            ui.log("✗ 内置原版 avbroot 不可用: " + e.getMessage());
+            return null;
+        }
 
         WorkflowState.DeviceIdentity live = WorkflowState.DeviceIdentity.readLive(ops);
         ui.log("设备: " + live.summary());
@@ -588,41 +609,42 @@ public final class FlashEngine {
         return live;
     }
 
-    private boolean exportInitBootRaw(WorkflowState.DeviceIdentity live) {
-        ui.log("========== 导出 init_boot_raw ==========");
-        String dev = resolveDeviceNode("init_boot", live.slot);
-        long size = ops.deviceSize(dev);
-        if (size < 4096) {
-            ui.log("✗ init_boot 分区大小异常: " + size);
+    private boolean exportInitBootRaw(String backupDir) {
+        ui.log("========== 导出 init_boot_raw（原版 avbroot 解包）==========");
+        File tmpInit = null;
+        File tmpToml = null;
+        File tmpRaw = null;
+        try {
+            if (!cacheDir.exists()) cacheDir.mkdirs();
+            tmpInit = File.createTempFile("avb_init_src_", ".img", cacheDir);
+            tmpToml = File.createTempFile("avb_init_info_", ".toml", cacheDir);
+            tmpRaw = File.createTempFile("avb_init_raw_", ".img", cacheDir);
+            DeviceOps.OpResult cpIn = ops.copySharedToPrivate(backupDir + "/init_boot.img", tmpInit);
+            if (!cpIn.ok || !tmpInit.isFile() || tmpInit.length() <= 0) {
+                ui.log("✗ 复制 init_boot 备份失败: " + cpIn.message);
+                return false;
+            }
+            avb.unpackAppended(tmpInit, tmpToml, tmpRaw);
+            long contentSize = tmpRaw.length();
+            DeviceOps.OpResult cpOut = ops.copyPrivateToShared(tmpRaw, rawFile);
+            if (!cpOut.ok) {
+                ui.log("✗ 导出 init_boot_raw 失败: " + cpOut.message);
+                return false;
+            }
+            long got = ops.fileSize(rawFile);
+            if (got != contentSize) {
+                ui.log("✗ 导出大小不符: " + got + " != " + contentSize);
+                return false;
+            }
+            ui.log("✓ 已由原版 avbroot 解包导出 " + rawFile + "  (" + contentSize + " B)");
+        } catch (Exception e) {
+            ui.log("✗ 解包 init_boot 失败: " + e.getMessage());
             return false;
+        } finally {
+            safeDelete(tmpInit);
+            safeDelete(tmpToml);
+            safeDelete(tmpRaw);
         }
-        byte[] last = ops.readBlocks(dev, (size - 4096) / 4096, 1);
-        if (last == null || last.length < 4096) {
-            ui.log("✗ 读取 footer 失败");
-            return false;
-        }
-        long[] f = Avb.footer(last);
-        if (f == null) {
-            ui.log("✗ init_boot 上没有 AVB footer");
-            return false;
-        }
-        long contentSize = f[2];
-        if (contentSize <= 0 || contentSize >= size) {
-            ui.log("✗ init_boot 内容大小异常: " + contentSize);
-            return false;
-        }
-        long blocks = (contentSize + 4095L) / 4096L;
-        DeviceOps.OpResult r = ops.dumpDevicePrefixToFile(dev, rawFile, blocks, contentSize);
-        if (!r.ok) {
-            ui.log("✗ 导出失败: " + r.message);
-            return false;
-        }
-        long got = ops.fileSize(rawFile);
-        if (got != contentSize) {
-            ui.log("✗ 导出大小不符: " + got + " != " + contentSize);
-            return false;
-        }
-        ui.log("✓ 已导出 " + rawFile + "  (" + contentSize + " B)");
         ui.log("");
         ui.log("【下一步 · 需要你手动做一次】");
         ui.log("1. 打开 KernelSU / KernelSU-Next 管理器");
@@ -815,15 +837,10 @@ public final class FlashEngine {
         store.ensureDirs();
         store.clearMarkersFrom(3);
 
-        AvbKey key = loadOrGenerateKeyForStep3();
+        KeyMaterial key = loadOrGenerateKeyForStep3();
         if (key == null) return false;
 
-        byte[] pkmd = key.pkmd();
-        if (!verifyKeyPairSelfTest(key, pkmd)) {
-            ui.log("✗ 密钥对自检失败，已中止");
-            return false;
-        }
-
+        byte[] pkmd = key.pkmd;
         String fpSha256 = WorkflowState.sha256Hex(pkmd);
         String fpShort = fpSha256.substring(0, 12);
 
@@ -843,7 +860,7 @@ public final class FlashEngine {
     }
 
     /** 仅允许在 ③ 调用：存在有效 PEM 则复用，不存在则显式生成新密钥；PEM 损坏则中止 */
-    private AvbKey loadOrGenerateKeyForStep3() throws Exception {
+    private KeyMaterial loadOrGenerateKeyForStep3() throws Exception {
         ui.log("========== ③ 准备签名密钥 ==========");
         if (!ops.mkdirs(keysDir)) {
             ui.log("✗ 无法创建密钥目录: " + keysDir);
@@ -851,38 +868,37 @@ public final class FlashEngine {
         }
         String pemPath = keysDir + "/avb_private.pem";
         String pem = ops.readSharedText(pemPath);
-        AvbKey key;
+        byte[] pkmd;
         if (pem != null && !pem.trim().isEmpty()) {
             if (!pem.contains("PRIVATE KEY")) {
                 ui.log("✗ 已有私钥文件格式无效: " + pemPath + "，已中止（不会覆盖）");
                 return null;
             }
             try {
-                key = AvbKey.fromPkcs8(pemDecode(pem));
+                AvbKey.validateRsa2048Pkcs8(pemDecode(pem));
+                pkmd = encodePublicKeyViaAvbroot(pem);
             } catch (Exception e) {
-                ui.log("✗ 解析已有私钥失败: " + e + "，已中止（不会覆盖）");
+                ui.log("✗ 解析或编码已有私钥失败: " + e.getMessage() + "，已中止（不会覆盖）");
                 return null;
             }
-            ui.log("✓ 读取到已有密钥: " + pemPath);
+            ui.log("✓ 读取到已有密钥并通过原版 avbroot 编码校验: " + pemPath);
         } else {
             ui.log("未检测到已有私钥，显式生成 RSA-2048 密钥（几秒）…");
-            key = AvbKey.generate();
-            String pemText = toPem(key.pkcs8);
-            if (!writeSharedTextVerified(pemPath, pemText)) {
+            byte[] pkcs8 = AvbKey.generatePkcs8();
+            pem = toPem(pkcs8);
+            pkmd = encodePublicKeyViaAvbroot(pem);
+            if (!writeSharedTextVerified(pemPath, pem)) {
                 ui.log("✗ 保存新私钥失败: " + pemPath);
                 return null;
             }
-            // 重新加载核对持久化后的 PEM 与内存密钥完全一致
             String reloaded = ops.readSharedText(pemPath);
-            if (reloaded == null || !Arrays.equals(
-                    AvbKey.fromPkcs8(pemDecode(reloaded)).pkmd(), key.pkmd())) {
+            if (reloaded == null || !Arrays.equals(encodePublicKeyViaAvbroot(reloaded), pkmd)) {
                 ui.log("✗ 新密钥回读重加载核对失败");
                 return null;
             }
             ui.log("✓ 新密钥已保存并回读核对通过: " + pemPath);
         }
 
-        byte[] pkmd = key.pkmd();
         String fpSha = WorkflowState.sha256Hex(pkmd);
         String fpShort = fpSha.substring(0, 12);
         if (!writeSharedBytesVerified(keysDir + "/avb_pkmd.bin", pkmd)) {
@@ -894,25 +910,23 @@ public final class FlashEngine {
             return null;
         }
         ui.log("公钥指纹(SHA-256): " + fpSha);
-        return key;
+        return new KeyMaterial(pem, pkmd);
     }
 
-    private static boolean verifyKeyPairSelfTest(AvbKey key, byte[] pkmd) {
+    private byte[] encodePublicKeyViaAvbroot(String pemText) throws Exception {
+        File tmpPem = writeTempPrivatePem(pemText);
         try {
-            if (key.bits() != AvbKey.BITS || pkmd.length != AvbKey.PKMD_SIZE) return false;
-            byte[] probe = Avb.sha256("avb-keypair-self-check-v3".getBytes(StandardCharsets.UTF_8));
-            byte[] sig = key.sign(probe);
-            return AvbKey.verify(pkmd, probe, sig);
-        } catch (Exception e) {
-            return false;
+            return avb.encodePublicKey(tmpPem);
+        } finally {
+            safeDelete(tmpPem);
         }
     }
 
     /**
      * 供 ④ 和 ⑤ 调用的严格密钥加载：绝不自动生成新密钥！
-     * 必须存在有效 PEM，通过密钥对自检，且推导出的公钥 SHA-256 必须等于预期指纹。
+     * 必须存在有效 PEM，经原版 avbroot 编码出的公钥 SHA-256 必须等于预期指纹。
      */
-    private AvbKey loadAndVerifyExistingKey(String expectedFpSha256, String expectedFpLabel) throws Exception {
+    private KeyMaterial loadAndVerifyExistingKey(String expectedFpSha256, String expectedFpLabel) throws Exception {
         ui.log("========== 核对已有私钥 ==========");
         String pemPath = keysDir + "/avb_private.pem";
         String pem = ops.readSharedText(pemPath);
@@ -922,16 +936,12 @@ public final class FlashEngine {
             ui.log("  请放回原私钥，或重新执行「③ 准备签名密钥」。");
             return null;
         }
-        AvbKey key;
+        byte[] pkmd;
         try {
-            key = AvbKey.fromPkcs8(pemDecode(pem));
+            AvbKey.validateRsa2048Pkcs8(pemDecode(pem));
+            pkmd = encodePublicKeyViaAvbroot(pem);
         } catch (Exception e) {
-            ui.log("✗ 私钥解析失败: " + e);
-            return null;
-        }
-        byte[] pkmd = key.pkmd();
-        if (!verifyKeyPairSelfTest(key, pkmd)) {
-            ui.log("✗ 私钥/公钥对自检失败");
+            ui.log("✗ 私钥解析或 avbroot 编码失败: " + e.getMessage());
             return null;
         }
         String actualFp = WorkflowState.sha256Hex(pkmd);
@@ -942,7 +952,7 @@ public final class FlashEngine {
             return null;
         }
         ui.log("✓ 私钥推导公钥与" + expectedFpLabel + "一致（指纹 " + actualFp.substring(0, 12) + "）");
-        return key;
+        return new KeyMaterial(pem, pkmd);
     }
 
     // ------------------------------------------------------------ ④ 签名备份镜像并生成刷写包
@@ -1019,9 +1029,9 @@ public final class FlashEngine {
                 ui.log("✗ 步骤 ③ 密钥指纹无效");
                 return false;
             }
-            AvbKey key = loadAndVerifyExistingKey(expectedFp, "步骤 ③");
+            KeyMaterial key = loadAndVerifyExistingKey(expectedFp, "步骤 ③");
             if (key == null) return false;
-            byte[] pkmd = key.pkmd();
+            byte[] pkmd = key.pkmd;
 
             // 4) 核对 ① 备份目录中的全部 8 份备份文件（大小 + SHA-256，绝不读块分区）
             if (!ops.isDir(bm.backupDir)) {
@@ -1063,136 +1073,118 @@ public final class FlashEngine {
                 }
             }
 
-            // 5) 基于已校验的备份副本在 staged_building/ 生成全部 8 份产物（① 备份目录原样不动）
-            ui.log("— 基于 ① 备份副本 + ② 私有补丁 + ③ 密钥生成刷写包 —");
-            for (int i = 0; i < WorkflowState.PART.length; i++) {
-                if (abort) {
-                    ui.log("✗ 已停止");
-                    return false;
-                }
-                String p = WorkflowState.PART[i];
-                WorkflowState.PartEntry be = bm.parts.get(p);
-                String srcBackup = bm.backupDir + "/" + p + ".img";
-                File buildOut = store.buildingImageFile(p);
-
-                // 先将 ① 的单份备份复制到私有临时工作文件并二次复核 SHA-256（防共享目录 TOCTOU）
-                File tmpCopy = new File(store.stagedBuildingDir, p + ".src.tmp");
-                try {
-                    DeviceOps.OpResult copyRes = ops.copySharedToPrivate(srcBackup, tmpCopy);
-                    if (!copyRes.ok || !tmpCopy.isFile() || tmpCopy.length() != be.size) {
-                        ui.log("✗ 复制备份副本失败: " + p + " " + copyRes.message);
+            // 5) 基于已校验的备份副本，调用原版 avbroot 在 staged_building/ 生成全部 8 份产物（① 备份目录原样不动）
+            ui.log("— 基于 ① 备份副本 + ② 私有补丁 + ③ 密钥，调用原版 avbroot 生成刷写包 —");
+            File tmpPem = writeTempPrivatePem(key.pemText);
+            File tmpPkmd = writeTempPrivateBytes("avb_pkmd_", ".bin", pkmd);
+            List<String> discoveredChains = null;
+            try {
+                for (int i = 0; i < WorkflowState.PART.length; i++) {
+                    if (abort) {
+                        ui.log("✗ 已停止");
                         return false;
                     }
-                    if (!be.sha256.equals(WorkflowState.sha256Local(tmpCopy))) {
-                        ui.log("✗ 备份副本二次 SHA-256 校验失败（文件在读取过程中被改动）: " + p);
+                    String p = WorkflowState.PART[i];
+                    WorkflowState.PartEntry be = bm.parts.get(p);
+                    String srcBackup = bm.backupDir + "/" + p + ".img";
+                    File buildOut = store.buildingImageFile(p);
+
+                    // 先将 ① 的单份备份复制到私有临时工作文件并二次复核 SHA-256（防共享目录 TOCTOU）
+                    File tmpCopy = new File(store.stagedBuildingDir, p + ".src.tmp");
+                    try {
+                        DeviceOps.OpResult copyRes = ops.copySharedToPrivate(srcBackup, tmpCopy);
+                        if (!copyRes.ok || !tmpCopy.isFile() || tmpCopy.length() != be.size) {
+                            ui.log("✗ 复制备份副本失败: " + p + " " + copyRes.message);
+                            return false;
+                        }
+                        if (!be.sha256.equals(WorkflowState.sha256Local(tmpCopy))) {
+                            ui.log("✗ 备份副本二次 SHA-256 校验失败（文件在读取过程中被改动）: " + p);
+                            return false;
+                        }
+
+                        if ("devinfo".equals(p)) {
+                            byte[] dev = WorkflowState.readBytes(tmpCopy);
+                            byte[] patchedDev = DevInfo.patch(dev, pkmd);
+                            WorkflowState.writeBytesAtomic(buildOut, patchedDev);
+                            ui.log("✓ devinfo.img 已基于备份写入小端序公钥（is_unlocked=0, len=520 LE）");
+                        } else if ("vbmeta".equals(p)) {
+                            try {
+                                discoveredChains = avb.resignRootVbmeta(
+                                        tmpCopy, buildOut, tmpPem, pkmd, RESIGNED_CHAIN_CHILDREN, be.size);
+                            } catch (AvbBackend.AvbBackendException ae) {
+                                ui.log("✗ 主 vbmeta 重签被拒绝: " + ae.getMessage());
+                                return false;
+                            }
+                            ui.log("✓ vbmeta 已由原版 avbroot 重签（发现链式分区: " + discoveredChains + "）");
+                            for (String child : RESIGNED_CHAIN_CHILDREN) {
+                                if (!discoveredChains.contains(child)) {
+                                    ui.log("✗ 主 vbmeta 缺少预期链式分区描述符: " + child);
+                                    return false;
+                                }
+                            }
+                            for (String found : discoveredChains) {
+                                if (!RESIGNED_CHAIN_CHILDREN.contains(found)) {
+                                    ui.log("⚠ 主 vbmeta 包含额外链式分区（保持原公钥未改写）: " + found);
+                                }
+                            }
+                        } else if ("init_boot".equals(p)) {
+                            File tmpToml = new File(store.stagedBuildingDir, "init_boot.toml.tmp");
+                            File tmpUnusedRaw = new File(store.stagedBuildingDir, "init_boot.raw.tmp");
+                            try {
+                                ui.log("  init_boot 备份底本 " + be.size + " B + 私有补丁 "
+                                        + patchedLen + " B → 原版 avbroot 重打包…");
+                                avb.unpackAppended(tmpCopy, tmpToml, tmpUnusedRaw);
+                                avb.packAppended(tmpToml, privPatch, buildOut, tmpPem);
+                            } catch (AvbBackend.AvbBackendException ae) {
+                                ui.log("✗ init_boot 重签失败: " + ae.getMessage());
+                                return false;
+                            } finally {
+                                safeDelete(tmpToml);
+                                safeDelete(tmpUnusedRaw);
+                            }
+                            ui.log("✓ init_boot 已由原版 avbroot 重签（新内容 " + patchedLen + " B）");
+                        } else {
+                            // vbmeta_system / boot / vendor_boot / dtbo / recovery：原版 avbroot repack --force
+                            try {
+                                avb.repackPartition(tmpCopy, buildOut, tmpPem, be.size);
+                            } catch (AvbBackend.AvbBackendException ae) {
+                                ui.log("✗ " + p + " 重签失败: " + ae.getMessage());
+                                return false;
+                            }
+                            ui.log("✓ " + p + " 已由原版 avbroot 重签（" + buildOut.length() + " B）");
+                        }
+                    } finally {
+                        safeDelete(tmpCopy);
+                    }
+                }
+
+                // 6) 对 staged_building/ 内全部 8 份产物做大小校验 + devinfo 校验 + 原版 avbroot 整链递归校验
+                Map<String, WorkflowState.PartEntry> signedEntries =
+                        new LinkedHashMap<String, WorkflowState.PartEntry>();
+                for (int i = 0; i < WorkflowState.PART.length; i++) {
+                    String p = WorkflowState.PART[i];
+                    File built = store.buildingImageFile(p);
+                    long expectedSize = bm.parts.get(p).size;
+                    if (!built.isFile() || built.length() != expectedSize) {
+                        ui.log("✗ 生成产物大小与备份不一致: " + p + " (" + built.length() + " != " + expectedSize + ")");
                         return false;
                     }
-
-                    if ("vbmeta".equals(p) || "vbmeta_system".equals(p)) {
-                        byte[] img = WorkflowState.readBytes(tmpCopy);
-                        if (img == null) {
-                            ui.log("✗ 读取备份副本失败: " + p);
-                            return false;
-                        }
-                        byte[] out;
-                        try {
-                            out = Avb.resign(img, key, null, p, RESIGNED_CHAIN_CHILDREN);
-                            Avb.verify(out, pkmd, p);
-                        } catch (Avb.AvbException ae) {
-                            ui.log("✗ " + p + " 重签被拒绝（不支持的布局或签名异常）: " + ae.getMessage());
-                            return false;
-                        }
-                        WorkflowState.writeBytesAtomic(buildOut, out);
-                        ui.log("✓ " + p + " 已基于备份重签（" + out.length + " B）");
-                    } else if ("init_boot".equals(p)) {
-                        byte[] stock = WorkflowState.readBytes(tmpCopy);
-                        byte[] patched = WorkflowState.readBytes(privPatch);
-                        if (stock == null || patched == null) {
-                            ui.log("✗ 读取 init_boot 备份或私有补丁失败");
-                            return false;
-                        }
-                        ui.log("  init_boot 备份底本 " + stock.length + " B + 私有补丁 "
-                                + patched.length + " B → 重签…");
-                        byte[] out = Avb.resign(stock, key, patched, "init_boot");
-                        Avb.verify(out, pkmd, "init_boot");
-                        WorkflowState.writeBytesAtomic(buildOut, out);
-                        ui.log("✓ init_boot 已重签（新内容 " + patched.length + " B）");
-                    } else if ("devinfo".equals(p)) {
-                        byte[] dev = WorkflowState.readBytes(tmpCopy);
-                        if (dev == null || dev.length < 4096 || dev.length > 65536
-                                || (dev.length % 4096) != 0) {
-                            ui.log("✗ devinfo 备份大小异常");
-                            return false;
-                        }
-                        dev[0x0D] = 0;
-                        dev[0x0E] = 0;
-                        Arrays.fill(dev, 0x98, 0x98 + 2048, (byte) 0);
-                        Avb.writeU32LE(dev, 0x94, pkmd.length);
-                        System.arraycopy(pkmd, 0, dev, 0x98, pkmd.length);
-                        WorkflowState.writeBytesAtomic(buildOut, dev);
-                        ui.log("✓ devinfo.img 已基于备份写入公钥（is_unlocked=0）");
-                    } else {
-                        // boot / vendor_boot / dtbo / recovery：在私有副本原地改写 vbmeta 块，① 备份原样不动
-                        long size = tmpCopy.length();
-                        byte[] last = readSlice(tmpCopy, size - 4096L, 4096);
-                        long[] f = Avb.footer(last);
-                        if (f == null) {
-                            ui.log("✗ " + p + " 备份缺少 AVB footer");
-                            return false;
-                        }
-                        long voff = f[0], vsize = f[1];
-                        if (voff <= 0 || vsize <= 0 || voff + vsize > size - Avb.FOOTER_SIZE) {
-                            ui.log("✗ " + p + " 备份 footer 偏移异常");
-                            return false;
-                        }
-                        byte[] blob = readSlice(tmpCopy, voff, (int) vsize);
-                        byte[] newBlob = Avb.resignBlob(blob, key);
-                        Avb.verifyBlobSignature(newBlob, pkmd);
-                        writeSlice(tmpCopy, voff, newBlob);
-                        Files.move(tmpCopy.toPath(), buildOut.toPath(),
-                                StandardCopyOption.REPLACE_EXISTING,
-                                StandardCopyOption.ATOMIC_MOVE);
-                        ui.log("✓ " + p + " 已基于备份重签（vbmeta@0x" + Long.toHexString(voff) + "）");
+                    String sha = WorkflowState.sha256Local(built);
+                    String md5 = WorkflowState.md5Local(built);
+                    if (sha.isEmpty() || md5.isEmpty()) {
+                        ui.log("✗ 计算生成产物摘要失败: " + p);
+                        return false;
                     }
-                } finally {
-                    if (tmpCopy.exists()) tmpCopy.delete();
+                    signedEntries.put(p, new WorkflowState.PartEntry(p, built.length(), sha, md5));
                 }
-            }
 
-            // 6) 对 staged_building/ 内全部 8 份产物做单份自检 + 整链父子递归校验并计算摘要
-            Map<String, WorkflowState.PartEntry> signedEntries =
-                    new LinkedHashMap<String, WorkflowState.PartEntry>();
-            Map<String, File> builtAvbFiles = new LinkedHashMap<String, File>();
-            for (int i = 0; i < WorkflowState.PART.length; i++) {
-                String p = WorkflowState.PART[i];
-                File built = store.buildingImageFile(p);
-                long expectedSize = bm.parts.get(p).size;
-                if (!built.isFile() || built.length() != expectedSize) {
-                    ui.log("✗ 生成产物大小与备份不一致: " + p);
+                String chainErr = verifyPackageFullChain(
+                        avb, store.buildingImageFile("devinfo"), store.buildingImageFile("vbmeta"), pkmd);
+                if (chainErr != null) {
+                    ui.log("✗ 原版 avbroot 整链校验失败（拒绝开放 ⑤）: " + chainErr);
                     return false;
                 }
-                String keyErr = verifyStagedImageMatchesKey(p, built, pkmd);
-                if (keyErr != null) {
-                    ui.log("✗ 生成产物公钥/签名自检失败(" + p + "): " + keyErr);
-                    return false;
-                }
-                if (!"devinfo".equals(p)) {
-                    builtAvbFiles.put(p, built);
-                }
-                String sha = WorkflowState.sha256Local(built);
-                String md5 = WorkflowState.md5Local(built);
-                if (sha.isEmpty() || md5.isEmpty()) {
-                    ui.log("✗ 计算生成产物摘要失败: " + p);
-                    return false;
-                }
-                signedEntries.put(p, new WorkflowState.PartEntry(p, built.length(), sha, md5));
-            }
-            String chainErr = verifyPackageFullChain(store.buildingImageFile("devinfo"), builtAvbFiles, pkmd);
-            if (chainErr != null) {
-                ui.log("✗ 整链父子信任关系校验失败（拒绝开放 ⑤）: " + chainErr);
-                return false;
-            }
-            ui.log("✓ 整链父子递归校验通过（devinfo → vbmeta → 全部 6 个子分区）");
+                ui.log("✓ 原版 avbroot 离线整链校验通过（devinfo → vbmeta → 全部 6 个子分区与内容哈希）");
 
             String pkgTime = now();
             String fpShort = expectedFp.substring(0, 12);
@@ -1287,8 +1279,7 @@ public final class FlashEngine {
                 ui.log("✗ 导出包私钥无法回读");
                 return false;
             }
-            AvbKey backedKey = AvbKey.fromPkcs8(pemDecode(backedPem));
-            if (!expectedFp.equals(WorkflowState.sha256Hex(backedKey.pkmd()))) {
+            if (!expectedFp.equals(WorkflowState.sha256Hex(encodePublicKeyViaAvbroot(backedPem)))) {
                 ui.log("✗ 导出包私钥推导公钥与清单不一致");
                 return false;
             }
@@ -1345,7 +1336,11 @@ public final class FlashEngine {
                             + "   init_boot_patched.img  私有验收后的修补镜像\n"
                             + "   README.txt             说明\n\n"
                             + "⚠ 请先把该目录复制到手机之外，再进行「⑤ 刷入并验证」。");
-            return true;
+                return true;
+            } finally {
+                safeDelete(tmpPem);
+                safeDelete(tmpPkmd);
+            }
         } finally {
             store.clearStagedBuilding();
         }
@@ -1448,9 +1443,9 @@ public final class FlashEngine {
         ui.log("✓ 设备/版本/槽位核对通过: " + live.summary());
 
         // 严禁自动生成密钥：校验已有私钥推导公钥与清单一致
-        AvbKey key = loadAndVerifyExistingKey(manifest.keyFpSha256, "刷写清单");
+        KeyMaterial key = loadAndVerifyExistingKey(manifest.keyFpSha256, "刷写清单");
         if (key == null) return false;
-        byte[] pkmd = key.pkmd();
+        byte[] pkmd = key.pkmd;
 
         // 首次写入前全量校验私有暂存的 8 个镜像（大小、SHA-256、AVB 签名/公钥、目标分区大小）
         if (!verifyAllStagedImages(manifest, pkmd, true)) {
@@ -1612,6 +1607,23 @@ public final class FlashEngine {
                 }
             }
 
+            ui.log("— 原版 avbroot 实机全链核验（avbroot avb verify-device）—");
+            File tmpDevicePkmd = writeTempPrivateBytes("avb_dev_pkmd_", ".bin", pkmd);
+            try {
+                DeviceOps.OpResult devVerify = ops.runAvbrootVerifyDevice(avb.binaryPath(), tmpDevicePkmd);
+                if (!devVerify.ok) {
+                    journal.status = WorkflowState.TxStatus.FAILED;
+                    journal.lastError = "实机 avbroot verify-device 失败: " + devVerify.message;
+                    store.writeFlashJournal(journal);
+                    ui.log("✗ 实机 avbroot verify-device 未通过，已锁定重启！");
+                    ui.log("  " + devVerify.message);
+                    return false;
+                }
+                ui.log("✓ 原版 avbroot 实机块设备全链校验通过");
+            } finally {
+                safeDelete(tmpDevicePkmd);
+            }
+
             journal.status = WorkflowState.TxStatus.VERIFIED_ALL;
             journal.lastError = "";
             store.writeFlashJournal(journal);
@@ -1735,7 +1747,6 @@ public final class FlashEngine {
 
     private boolean verifyAllStagedImages(WorkflowState.SignedManifest manifest,
                                           byte[] pkmd, boolean checkLiveBlockDevices) {
-        Map<String, File> avbFiles = new LinkedHashMap<String, File>();
         for (int i = 0; i < WorkflowState.PART.length; i++) {
             String p = WorkflowState.PART[i];
             WorkflowState.PartEntry entry = manifest.parts.get(p);
@@ -1755,14 +1766,6 @@ public final class FlashEngine {
                 ui.log("   实际: " + actualSha);
                 return false;
             }
-            String keyErr = verifyStagedImageMatchesKey(p, staged, pkmd);
-            if (keyErr != null) {
-                ui.log("✗ 私有镜像公钥/签名核对失败(" + p + "): " + keyErr);
-                return false;
-            }
-            if (!"devinfo".equals(p)) {
-                avbFiles.put(p, staged);
-            }
             if (checkLiveBlockDevices) {
                 String dev = resolveDeviceNode(p, manifest.identity.slot);
                 long dsize = ops.deviceSize(dev);
@@ -1772,9 +1775,10 @@ public final class FlashEngine {
                 }
             }
         }
-        String chainErr = verifyPackageFullChain(store.stagedImageFile("devinfo"), avbFiles, pkmd);
+        String chainErr = verifyPackageFullChain(
+                avb, store.stagedImageFile("devinfo"), store.stagedImageFile("vbmeta"), pkmd);
         if (chainErr != null) {
-            ui.log("✗ 私有刷写包整链父子信任关系核对失败: " + chainErr);
+            ui.log("✗ 私有刷写包原版 avbroot 整链核对失败: " + chainErr);
             return false;
         }
         return true;
@@ -1782,113 +1786,45 @@ public final class FlashEngine {
 
     /**
      * 独立整链父子信任关系核验：
-     * 从 devinfo 提取根公钥 → 校验顶层 vbmeta → 沿 TAG_CHAIN 描述符递归校验全部 6 个子分区。
+     * 1) 校验 devinfo 小端序 0x94 长度与锁定标志，提取根公钥；
+     * 2) 调用原版 `avbroot avb verify -i vbmeta.img -p <rootPkmd>` 递归校验顶层 vbmeta 及全部链式子分区与内容哈希。
      */
-    static String verifyPackageFullChain(File devinfoFile, Map<String, File> avbFiles, byte[] expectedPkmd) {
+    static String verifyPackageFullChain(AvbBackend avb, File devinfoFile,
+                                         File rootVbmetaFile, byte[] expectedPkmd) {
+        File tmpPkmd = null;
         try {
             byte[] dev = WorkflowState.readBytes(devinfoFile);
-            if (dev == null || dev.length < 0x98 + Avb.PKMD_SIZE) {
-                return "devinfo 大小异常";
+            String devErr = DevInfo.verify(dev, expectedPkmd);
+            if (devErr != null) {
+                return devErr;
             }
-            if (dev[0x0D] != 0 || dev[0x0E] != 0) {
-                return "devinfo is_unlocked 标志非 0";
-            }
-            int pkLen = Avb.readU32LE(dev, 0x94);
-            if (pkLen != Avb.PKMD_SIZE) {
-                return "devinfo 公钥长度异常: " + pkLen;
-            }
-            byte[] rootPkmd = Arrays.copyOfRange(dev, 0x98, 0x98 + Avb.PKMD_SIZE);
-            if (!Arrays.equals(rootPkmd, expectedPkmd)) {
-                return "devinfo 根公钥与预期密钥不一致";
-            }
-            Set<String> reached = Avb.verifyChainRecursive(avbFiles, rootPkmd, "vbmeta");
-            for (String child : RESIGNED_CHAIN_CHILDREN) {
-                if (!reached.contains(child)) {
-                    return "父 vbmeta 链式描述符未覆盖子分区: " + child;
-                }
-            }
+            byte[] rootPkmd = DevInfo.extractPublicKey(dev);
+            File dir = rootVbmetaFile.getParentFile();
+            tmpPkmd = File.createTempFile("avb_verify_pkmd_", ".bin", dir);
+            WorkflowState.writeBytesAtomic(tmpPkmd, rootPkmd);
+            avb.verifyImage(rootVbmetaFile, tmpPkmd);
             return null;
         } catch (Exception e) {
             return e.getMessage() != null ? e.getMessage() : e.toString();
+        } finally {
+            safeDelete(tmpPkmd);
         }
     }
 
-    static String verifyStagedImageMatchesKey(String part, File stagedFile, byte[] pkmd) {
-        try {
-            if ("devinfo".equals(part)) {
-                byte[] dev = WorkflowState.readBytes(stagedFile);
-                if (dev == null || dev.length < 0x98 + Avb.PKMD_SIZE) {
-                    return "devinfo 大小异常";
-                }
-                if (dev[0x0D] != 0 || dev[0x0E] != 0) {
-                    return "devinfo is_unlocked 标志非 0";
-                }
-                int len = Avb.readU32LE(dev, 0x94);
-                if (len != Avb.PKMD_SIZE) {
-                    return "devinfo 公钥长度字段异常: " + len;
-                }
-                byte[] embedded = Arrays.copyOfRange(dev, 0x98, 0x98 + Avb.PKMD_SIZE);
-                if (!Arrays.equals(embedded, pkmd)) {
-                    return "devinfo 中嵌入的公钥与私钥不匹配";
-                }
-                return null;
-            }
-            if ("vbmeta".equals(part) || "vbmeta_system".equals(part)) {
-                byte[] img = WorkflowState.readBytes(stagedFile);
-                if (img == null) return "读取 " + part + " 失败";
-                Avb.verify(img, pkmd, part);
-                return null;
-            }
-            long fileLen = stagedFile.length();
-            if (fileLen < Avb.FOOTER_SIZE + 256) return "镜像过小";
-            RandomAccessFile raf = new RandomAccessFile(stagedFile, "r");
-            try {
-                byte[] tail = new byte[Avb.FOOTER_SIZE];
-                raf.seek(fileLen - Avb.FOOTER_SIZE);
-                raf.readFully(tail);
-                long[] f = Avb.footer(tail);
-                if (f == null) return "缺少 AVB footer";
-                long voff = f[0], vsize = f[1], contentSize = f[2];
-                if (voff <= 0 || vsize <= 0 || voff + vsize > fileLen - Avb.FOOTER_SIZE
-                        || contentSize <= 0 || contentSize > voff) {
-                    return "AVB footer 范围非法";
-                }
-                byte[] blob = new byte[(int) vsize];
-                raf.seek(voff);
-                raf.readFully(blob);
-                Avb.verifyBlobSignature(blob, pkmd);
+    private File writeTempPrivatePem(String pemText) throws IOException {
+        return writeTempPrivateBytes("avb_key_", ".pem", pemText.getBytes(StandardCharsets.UTF_8));
+    }
 
-                byte[] partNameBytes = part.getBytes(StandardCharsets.UTF_8);
-                for (Avb.Desc d : Avb.descriptors(blob)) {
-                    if (d.tag != Avb.TAG_HASH) continue;
-                    Avb.HashFields h = Avb.hashFields(blob, d, partNameBytes);
-                    if (h == null) continue;
-                    if (h.imageSize <= 0 || h.imageSize > voff) {
-                        return "hash 描述符 imageSize 非法";
-                    }
-                    byte[] salt = Avb.slice(blob, h.saltOff, h.saltLen);
-                    byte[] expectedDig = Avb.slice(blob, h.digestOff, h.digestLen);
-                    MessageDigest md = MessageDigest.getInstance("SHA-256");
-                    md.update(salt);
-                    raf.seek(0);
-                    long rem = h.imageSize;
-                    byte[] buf = new byte[65536];
-                    while (rem > 0) {
-                        int n = raf.read(buf, 0, (int) Math.min(buf.length, rem));
-                        if (n <= 0) return "镜像内容截断";
-                        md.update(buf, 0, n);
-                        rem -= n;
-                    }
-                    if (!Arrays.equals(md.digest(), expectedDig)) {
-                        return "镜像内容 SHA-256 与 AVB hash 描述符不符";
-                    }
-                }
-                return null;
-            } finally {
-                raf.close();
-            }
-        } catch (Exception e) {
-            return e.getMessage() != null ? e.getMessage() : e.toString();
+    private File writeTempPrivateBytes(String prefix, String suffix, byte[] data) throws IOException {
+        if (!cacheDir.exists()) cacheDir.mkdirs();
+        File f = File.createTempFile(prefix, suffix, cacheDir);
+        WorkflowState.writeBytesAtomic(f, data);
+        return f;
+    }
+
+    private static void safeDelete(File f) {
+        if (f != null && f.exists()) {
+            f.delete();
         }
     }
 

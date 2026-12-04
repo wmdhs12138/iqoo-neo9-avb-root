@@ -5,11 +5,32 @@ $jdk  = 'C:\Program Files\Java\jdk-24'
 $bt   = Join-Path $sdk 'build-tools\34.0.0'
 $jar  = Join-Path $sdk 'platforms\android-34\android.jar'
 $out  = Join-Path $proj 'build'
+$cache = Join-Path $proj '.cache'
 
-New-Item -ItemType Directory -Force $out | Out-Null
+$avbVer = '3.41.0'
+$avbZipName = "avbroot-$avbVer-aarch64-linux-android31.zip"
+$avbUrl = "https://github.com/chenxiaolong/avbroot/releases/download/v$avbVer/$avbZipName"
+$avbSha = '811df146adec57778571805e0951cf5c56e9ef158fd62c1c24e89327dda76f7e'
+
+New-Item -ItemType Directory -Force $out, $cache | Out-Null
 if (Test-Path "$out\classes") { Remove-Item "$out\classes" -Recurse -Force }
 if (Test-Path "$out\dex")     { Remove-Item "$out\dex" -Recurse -Force }
+if (Test-Path "$out\native")  { Remove-Item "$out\native" -Recurse -Force }
 Remove-Item "$out\*.apk" -Force -ErrorAction SilentlyContinue
+
+Write-Host "== 0/6 prepare official avbroot ($avbVer aarch64-linux-android31) =="
+$zipPath = Join-Path $cache $avbZipName
+if (-not (Test-Path $zipPath)) {
+    Invoke-WebRequest -Uri $avbUrl -OutFile $zipPath
+}
+$gotSha = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+if ($gotSha -ne $avbSha) {
+    throw "avbroot zip SHA-256 mismatch: got $gotSha, expected $avbSha"
+}
+$nativeDir = Join-Path $out 'native'
+Expand-Archive -Path $zipPath -DestinationPath $nativeDir -Force
+$avbBinPath = Join-Path $nativeDir 'avbroot'
+if (-not (Test-Path $avbBinPath)) { throw "avbroot binary not found in archive" }
 
 Write-Host "== 1/6 aapt2 link =="
 & "$bt\aapt2.exe" link -o "$out\base.apk" `
@@ -30,20 +51,25 @@ $classes = Get-ChildItem -Recurse "$out\classes" -Filter *.class | ForEach-Objec
 & "$bt\d8.bat" --lib $jar --min-api 26 --output "$out\dex" $classes
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
-Write-Host "== 4/6 add classes.dex =="
+Write-Host "== 4/6 add classes.dex & lib/arm64-v8a/libavbroot.so =="
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::Open("$out\base.apk", [System.IO.Compression.ZipArchiveMode]::Update)
-$old = $zip.GetEntry('classes.dex'); if ($old) { $old.Delete() }
-$entry = $zip.CreateEntry('classes.dex', [System.IO.Compression.CompressionLevel]::NoCompression)
-$s = $entry.Open()
-$bytes = [System.IO.File]::ReadAllBytes("$out\dex\classes.dex")
-$s.Write($bytes, 0, $bytes.Length)
-$s.Close()
+foreach ($pair in @(
+    @{ Name = 'classes.dex'; Path = "$out\dex\classes.dex" },
+    @{ Name = 'lib/arm64-v8a/libavbroot.so'; Path = $avbBinPath }
+)) {
+    $old = $zip.GetEntry($pair.Name); if ($old) { $old.Delete() }
+    $entry = $zip.CreateEntry($pair.Name, [System.IO.Compression.CompressionLevel]::NoCompression)
+    $s = $entry.Open()
+    $bytes = [System.IO.File]::ReadAllBytes($pair.Path)
+    $s.Write($bytes, 0, $bytes.Length)
+    $s.Close()
+}
 $zip.Dispose()
 
 Write-Host "== 5/6 zipalign =="
-& "$bt\zipalign.exe" -f 4 "$out\base.apk" "$out\aligned.apk"
+& "$bt\zipalign.exe" -f -p 4 "$out\base.apk" "$out\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 Write-Host "== 6/6 sign =="

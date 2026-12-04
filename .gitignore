@@ -47,3 +47,6 @@ Thumbs.db
 
 # apksigner 生成的签名文件
 *.idsig
+
+# 下载缓存的官方 avbroot 二进制包
+apk/.cache/

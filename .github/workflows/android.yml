@@ -27,18 +27,31 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Run unit & regression tests
+      - name: Download & verify official avbroot (Linux x86_64 for tests)
+        run: |
+          mkdir -p "$RUNNER_TEMP/avbroot-linux"
+          curl -fsSL -o "$RUNNER_TEMP/avbroot-linux.zip" \
+            https://github.com/chenxiaolong/avbroot/releases/download/v3.41.0/avbroot-3.41.0-x86_64-unknown-linux-gnu.zip
+          echo "267ec3df25e12652f6068701320b519bbd0a467db17f57efceb7a228e13e7b9c  $RUNNER_TEMP/avbroot-linux.zip" | sha256sum -c -
+          unzip -q -o "$RUNNER_TEMP/avbroot-linux.zip" -d "$RUNNER_TEMP/avbroot-linux"
+          chmod +x "$RUNNER_TEMP/avbroot-linux/avbroot"
+          "$RUNNER_TEMP/avbroot-linux/avbroot" --version
+          echo "AVBROOT_BIN=$RUNNER_TEMP/avbroot-linux/avbroot" >> "$GITHUB_ENV"
+
+      - name: Run unit & regression tests (against official avbroot)
         run: |
           mkdir -p apk/build/testclasses
           javac -encoding UTF-8 -source 8 -target 8 -d apk/build/testclasses \
-            apk/src/com/local/avbflash/Avb.java \
+            apk/src/com/local/avbflash/DevInfo.java \
+            apk/src/com/local/avbflash/AvbBackend.java \
+            apk/src/com/local/avbflash/AvbrootCli.java \
             apk/src/com/local/avbflash/AvbKey.java \
             apk/src/com/local/avbflash/DeviceOps.java \
             apk/src/com/local/avbflash/Shell.java \
             apk/src/com/local/avbflash/WorkflowState.java \
             apk/src/com/local/avbflash/FlashEngine.java \
             apk/test/FlashEngineTest.java
-          java -cp apk/build/testclasses com.local.avbflash.FlashEngineTest
+          java -Davbroot.bin="$AVBROOT_BIN" -cp apk/build/testclasses com.local.avbflash.FlashEngineTest
 
       - name: Set up Android SDK
         run: |
@@ -122,6 +135,8 @@ jobs:
           body: |
             AVB 一键 Root（iQOO Neo 9 / PD2338）
 
+            - 内置官方原版 `chenxiaolong/avbroot` v3.41.0（ARM64 原生二进制，GPL-3.0）负责全部 AVB 解包、重签与真机 `verify-device` 校验
+            - 修复 `devinfo+0x94` 公钥长度小端序写入（`08 02 00 00`）
             - `AVB-Flash-debug.apk`：debug 签名，便于调试
             - `AVB-Flash-release.apk`：发布签名（由仓库 Secrets 提供密钥；未配置时为 `-testkey`）
 

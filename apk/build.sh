@@ -8,6 +8,7 @@
 #   ANDROID_SDK_ROOT / ANDROID_HOME   Android SDK 路径（必须）
 #   BUILD_TOOLS_VERSION               默认 34.0.0
 #   VERSION_CODE / VERSION_NAME       版本号，默认 1 / 1.0
+#   AVBROOT_ANDROID_BIN               可选：本地预置的 aarch64-linux-android avbroot 可执行文件路径
 #   KEYSTORE_FILE / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD
 #                                     签名密钥（release 模式使用）
 #
@@ -35,11 +36,37 @@ PLATFORM_JAR="$SDK/platforms/android-34/android.jar"
 VERSION_CODE="${VERSION_CODE:-1}"
 VERSION_NAME="${VERSION_NAME:-1.0}"
 
+AVBROOT_VER="3.41.0"
+AVBROOT_ZIP_NAME="avbroot-${AVBROOT_VER}-aarch64-linux-android31.zip"
+AVBROOT_URL="https://github.com/chenxiaolong/avbroot/releases/download/v${AVBROOT_VER}/${AVBROOT_ZIP_NAME}"
+AVBROOT_SHA256="811df146adec57778571805e0951cf5c56e9ef158fd62c1c24e89327dda76f7e"
+
 cd "$(dirname "$0")"
 ROOT="$(pwd)"
 OUT="$ROOT/build/$MODE"
+CACHE="$ROOT/.cache"
 rm -rf "$OUT"
-mkdir -p "$OUT/classes" "$OUT/dex"
+mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/native/lib/arm64-v8a" "$CACHE"
+
+echo "== 0/6 准备官方原版 avbroot (${AVBROOT_VER} aarch64-linux-android31) =="
+if [ -n "${AVBROOT_ANDROID_BIN:-}" ] && [ -f "$AVBROOT_ANDROID_BIN" ]; then
+  cp "$AVBROOT_ANDROID_BIN" "$OUT/native/lib/arm64-v8a/libavbroot.so"
+else
+  ZIP_PATH="$CACHE/$AVBROOT_ZIP_NAME"
+  if [ ! -f "$ZIP_PATH" ]; then
+    echo "   下载 $AVBROOT_URL"
+    curl -fsSL -o "$ZIP_PATH.tmp" "$AVBROOT_URL"
+    mv "$ZIP_PATH.tmp" "$ZIP_PATH"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    echo "$AVBROOT_SHA256  $ZIP_PATH" | sha256sum -c -
+  else
+    echo "$AVBROOT_SHA256  $ZIP_PATH" | shasum -a 256 -c -
+  fi
+  unzip -p "$ZIP_PATH" avbroot > "$OUT/native/lib/arm64-v8a/libavbroot.so"
+fi
+chmod 755 "$OUT/native/lib/arm64-v8a/libavbroot.so"
+ls -lh "$OUT/native/lib/arm64-v8a/libavbroot.so"
 
 echo "== 1/6 aapt2 link (versionCode=$VERSION_CODE versionName=$VERSION_NAME) =="
 "$BT/aapt2" link \
@@ -64,12 +91,13 @@ find "$OUT/classes" -name '*.class' -print0 | xargs -0 "$BT/d8" \
   --min-api 26 \
   --output "$OUT/dex"
 
-echo "== 4/6 合并 classes.dex =="
+echo "== 4/6 合并 classes.dex 与 lib/arm64-v8a/libavbroot.so =="
 cp "$OUT/base.apk" "$OUT/merged.apk"
 ( cd "$OUT/dex" && zip -q -0 "$OUT/merged.apk" classes.dex )
+( cd "$OUT/native" && zip -q -0 "$OUT/merged.apk" lib/arm64-v8a/libavbroot.so )
 
 echo "== 5/6 zipalign =="
-"$BT/zipalign" -f 4 "$OUT/merged.apk" "$OUT/aligned.apk"
+"$BT/zipalign" -f -p 4 "$OUT/merged.apk" "$OUT/aligned.apk"
 
 echo "== 6/6 签名 =="
 SUFFIX=""
