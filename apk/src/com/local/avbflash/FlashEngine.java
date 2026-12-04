@@ -1126,7 +1126,8 @@ public final class FlashEngine {
                         }
                         dev[0x0D] = 0;
                         dev[0x0E] = 0;
-                        Avb.writeU32(dev, 0x94, pkmd.length);
+                        Arrays.fill(dev, 0x98, 0x98 + 2048, (byte) 0);
+                        Avb.writeU32LE(dev, 0x94, pkmd.length);
                         System.arraycopy(pkmd, 0, dev, 0x98, pkmd.length);
                         WorkflowState.writeBytesAtomic(buildOut, dev);
                         ui.log("✓ devinfo.img 已基于备份写入公钥（is_unlocked=0）");
@@ -1792,7 +1793,7 @@ public final class FlashEngine {
             if (dev[0x0D] != 0 || dev[0x0E] != 0) {
                 return "devinfo is_unlocked 标志非 0";
             }
-            int pkLen = Avb.readU32(dev, 0x94);
+            int pkLen = Avb.readU32LE(dev, 0x94);
             if (pkLen != Avb.PKMD_SIZE) {
                 return "devinfo 公钥长度异常: " + pkLen;
             }
@@ -1822,7 +1823,7 @@ public final class FlashEngine {
                 if (dev[0x0D] != 0 || dev[0x0E] != 0) {
                     return "devinfo is_unlocked 标志非 0";
                 }
-                int len = Avb.readU32(dev, 0x94);
+                int len = Avb.readU32LE(dev, 0x94);
                 if (len != Avb.PKMD_SIZE) {
                     return "devinfo 公钥长度字段异常: " + len;
                 }

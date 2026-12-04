@@ -157,7 +157,16 @@ public final class FlashEngineTest {
             Avb.verify(env.ops.blockDevices.get("/dev/block/by-name/init_boot_a"), userPkmd, "init_boot");
             Avb.verify(env.ops.blockDevices.get("/dev/block/by-name/boot_a"), userPkmd, "boot");
             byte[] devinfo = env.ops.blockDevices.get("/dev/block/by-name/devinfo");
-            assertEquals(Avb.PKMD_SIZE, Avb.readU32(devinfo, 0x94), "devinfo pkmd length");
+            assertEquals(Avb.PKMD_SIZE, Avb.readU32LE(devinfo, 0x94), "devinfo pkmd length (LE)");
+            assertTrue(Arrays.equals(new byte[]{0x08, 0x02, 0x00, 0x00}, Arrays.copyOfRange(devinfo, 0x94, 0x98)),
+                    "devinfo 0x94 must be little-endian 520 (08 02 00 00)");
+            // 回归拦截：大端序 00 00 02 08 的旧版错误 devinfo 必须被 verifyStagedImageMatchesKey 拒绝
+            File badBeDevinfo = new File(env.sharedRoot, "bad_be_devinfo.img");
+            byte[] badBe = devinfo.clone();
+            Avb.writeU32(badBe, 0x94, Avb.PKMD_SIZE);
+            WorkflowState.writeBytesAtomic(badBeDevinfo, badBe);
+            assertTrue(FlashEngine.verifyStagedImageMatchesKey("devinfo", badBeDevinfo, userPkmd) != null,
+                    "big-endian devinfo 0x94 must be rejected");
             assertTrue(Arrays.equals(userPkmd, Arrays.copyOfRange(devinfo, 0x98, 0x98 + Avb.PKMD_SIZE)),
                     "devinfo embedded pkmd must match user key");
 
@@ -319,7 +328,7 @@ public final class FlashEngineTest {
                     env.ops.flashOrderLog, "only first 2 partitions written before stop");
 
             byte[] devinfoMid = env.ops.blockDevices.get("/dev/block/by-name/devinfo");
-            assertEquals(0, Avb.readU32(devinfoMid, 0x94), "devinfo must remain untouched after early stop");
+            assertEquals(0, Avb.readU32LE(devinfoMid, 0x94), "devinfo must remain untouched after early stop");
 
             FlashEngine engRestarted = env.newEngine();
             FlashEngine.UiState midState = engRestarted.computeUiState();

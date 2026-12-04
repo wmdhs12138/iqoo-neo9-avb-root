@@ -72,6 +72,22 @@ public final class Avb {
         b[o + 3] = (byte) v;
     }
 
+    /** 小端序 u32（用于 QCOM UEFI ABL devinfo 等 ARM64 结构体字段，非 AVB 大端头） */
+    public static int readU32LE(byte[] b, int o) {
+        return (b[o] & 0xff)
+                | ((b[o + 1] & 0xff) << 8)
+                | ((b[o + 2] & 0xff) << 16)
+                | ((b[o + 3] & 0xff) << 24);
+    }
+
+    /** 小端序 u32（用于 QCOM UEFI ABL devinfo 等 ARM64 结构体字段，非 AVB 大端头） */
+    public static void writeU32LE(byte[] b, int o, int v) {
+        b[o] = (byte) v;
+        b[o + 1] = (byte) (v >>> 8);
+        b[o + 2] = (byte) (v >>> 16);
+        b[o + 3] = (byte) (v >>> 24);
+    }
+
     public static byte[] sha256(byte[]... parts) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-256");
         for (int i = 0; i < parts.length; i++) md.update(parts[i]);
