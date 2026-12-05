@@ -72,6 +72,18 @@ public final class FlashEngine {
         public String envWarning = "";
     }
 
+    /** 「升级 / 更换 SU（仅刷 init_boot，不清 data）」三步流程状态 */
+    public static final class SuUiState {
+        public final boolean[] done = new boolean[3];
+        public final boolean[] enabled = new boolean[3];
+        public boolean isYellow = false;
+        public boolean hasCleanRaw = false;
+        public boolean operationRunning = false;
+        public String activeOperation = "";
+        public boolean flashIncomplete = false;
+        public String hint = "";
+    }
+
     private static final class ActiveRun {
         final FlashEngine owner;
         final String operationName;
@@ -444,6 +456,467 @@ public final class FlashEngine {
     public boolean canReboot() {
         UiState st = computeUiState();
         return st.done[4] && !st.flashIncomplete && !st.operationRunning;
+    }
+
+    public String suCleanRawFile() {
+        return workDir + "/init_boot_clean.img";
+    }
+
+    // ------------------------------------------------------------ 升级 / 更换 SU（仅刷 init_boot，不清 data）
+
+    public SuUiState computeSuUiState() {
+        SuUiState st = new SuUiState();
+        WorkflowState.DeviceIdentity live = WorkflowState.DeviceIdentity.readLive(ops);
+        String envErr = live.validateSupported();
+        String vbState = ops.getProp("ro.boot.verifiedbootstate");
+        st.isYellow = "yellow".equalsIgnoreCase(vbState);
+
+        WorkflowState.FlashJournal journal = store.readFlashJournal();
+        if (journal != null && journal.isIncomplete()) {
+            st.flashIncomplete = true;
+            st.hint = "存在未完成的 8 分区刷写事务，请先在「首次完整刷写」页完成 ⑤ 续刷";
+        } else if (envErr != null) {
+            st.hint = envErr;
+        } else if (!st.isYellow) {
+            st.hint = "当前 verifiedbootstate=" + (vbState.isEmpty() ? "未知" : vbState)
+                    + "，请先完成「首次完整刷写」进入 yellow 状态后再使用本功能";
+        }
+
+        Map<String, String> su1 = store.readMarker("su_s1_ok");
+        Map<String, String> su2 = store.readMarker("su_s2_ok");
+        Map<String, String> su3 = store.readMarker("su_s3_ok");
+
+        if (envErr == null && st.isYellow && su1 != null
+                && WorkflowState.SCHEMA_VERSION.equals(su1.get("schema_version"))
+                && store.suLiveInitBootTomlFile().isFile()) {
+            WorkflowState.DeviceIdentity id1 = WorkflowState.DeviceIdentity.readFrom(su1);
+            if (id1 != null && live.diffAgainst(id1) == null
+                    && WorkflowState.isHex(su1.get("devinfo_fp_sha256"), 64)) {
+                st.done[0] = true;
+                st.hasCleanRaw = store.suCleanInitBootRawFile().isFile();
+            }
+        }
+        if (st.done[0] && su2 != null
+                && WorkflowState.SCHEMA_VERSION.equals(su2.get("schema_version"))
+                && store.suStagedInitBootFile().isFile()) {
+            String expectedSha = su2.get("staged_sha256");
+            String expectedFp = su1.get("devinfo_fp_sha256");
+            if (expectedSha != null && expectedFp != null
+                    && expectedFp.equals(su2.get("devinfo_fp_sha256"))
+                    && expectedSha.equals(WorkflowState.sha256Local(store.suStagedInitBootFile()))) {
+                st.done[1] = true;
+            }
+        }
+        if (st.done[1] && su3 != null
+                && WorkflowState.SCHEMA_VERSION.equals(su3.get("schema_version"))
+                && su2.get("staged_sha256").equals(su3.get("staged_sha256"))) {
+            st.done[2] = true;
+        }
+
+        ActiveRun active = ACTIVE_RUNS.get(privateRootKey);
+        if (active != null) {
+            st.operationRunning = true;
+            st.activeOperation = active.operationName;
+        }
+        if (st.operationRunning || st.flashIncomplete) {
+            st.enabled[0] = false;
+            st.enabled[1] = false;
+            st.enabled[2] = false;
+        } else {
+            st.enabled[0] = (envErr == null && st.isYellow);
+            st.enabled[1] = st.done[0];
+            st.enabled[2] = st.done[1];
+        }
+        return st;
+    }
+
+    /** SU-①：核对 yellow 状态与 devinfo 根公钥匹配当前私钥、备份当前 init_boot 并自动剥离旧 SU 导出干净 init_boot_clean.img */
+    public boolean runSuStepPrepare(String importedPemOrNull) throws Exception {
+        ActiveRun run = tryAcquireOperation("SU-① 核对密钥并剥离旧 SU");
+        if (run == null) return false;
+        try {
+            if (rejectIfFlashIncomplete("SU-① 核对密钥并剥离旧 SU")) return false;
+            return runSuStepPrepareLocked(importedPemOrNull);
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runSuStepPrepareLocked(String importedPemOrNull) throws Exception {
+        clearAbort();
+        ui.log("========== [SU 模式] ① 核对本机密钥 & 导出干净 init_boot ==========");
+        if (!ops.isRoot()) {
+            ui.log("✗ 没有 root 权限");
+            return false;
+        }
+        try {
+            ui.log("AVB 引擎: " + avb.version());
+        } catch (Exception e) {
+            ui.log("✗ 内置原版 avbroot 不可用: " + e.getMessage());
+            return false;
+        }
+        WorkflowState.DeviceIdentity live = WorkflowState.DeviceIdentity.readLive(ops);
+        String envErr = live.validateSupported();
+        if (envErr != null) {
+            ui.log("✗ 设备/系统校验失败: " + envErr);
+            return false;
+        }
+        String vbState = ops.getProp("ro.boot.verifiedbootstate");
+        if (!"yellow".equalsIgnoreCase(vbState)) {
+            ui.log("✗ 当前 verifiedbootstate=" + vbState + "，非 yellow 状态；请先使用「首次完整刷写」");
+            return false;
+        }
+        if (!ops.mkdirs(sharedBase) || !ops.mkdirs(keysDir) || !ops.mkdirs(workDir) || !ops.mkdirs(signedDir)) {
+            ui.log("✗ 无法创建工作目录: " + sharedBase);
+            return false;
+        }
+
+        // 1) 实时读取本机 devinfo 根公钥（小端序 0x94）
+        String devinfoNode = resolveDeviceNode("devinfo", live.slot);
+        long devinfoSize = ops.deviceSize(devinfoNode);
+        if (devinfoSize < DevInfo.MIN_SIZE || devinfoSize > DevInfo.MAX_SIZE) {
+            ui.log("✗ devinfo 分区大小异常: " + devinfoSize);
+            return false;
+        }
+        byte[] liveDevinfo = ops.readBlocks(devinfoNode, 0, (int) (devinfoSize / 4096L));
+        byte[] livePkmd;
+        try {
+            livePkmd = DevInfo.extractPublicKey(liveDevinfo);
+        } catch (Exception e) {
+            ui.log("✗ 本机 devinfo 中未找到有效的自定义根公钥: " + e.getMessage());
+            return false;
+        }
+        String liveFp = WorkflowState.sha256Hex(livePkmd);
+        ui.log("✓ 已读取本机 devinfo 根公钥指纹: " + liveFp.substring(0, 12));
+
+        // 2) 加载或导入私钥，强校验其推导公钥必须与本机 devinfo 逐字节一致
+        KeyMaterial matchedKey;
+        if (importedPemOrNull != null) {
+            matchedKey = validateImportedKeyBeforeCommit(importedPemOrNull);
+            if (matchedKey == null) return false;
+            if (!Arrays.equals(matchedKey.pkmd, livePkmd)) {
+                ui.log("✗ 导入的私钥与本机 devinfo 根公钥不匹配（已中止，未做任何改动）！");
+                ui.log("  导入私钥指纹: " + WorkflowState.sha256Hex(matchedKey.pkmd).substring(0, 12));
+                ui.log("  本机 devinfo: " + liveFp.substring(0, 12));
+                return false;
+            }
+            if (saveImportedKeyForStep3(matchedKey) == null) return false;
+        } else {
+            matchedKey = loadAndVerifyExistingKey(liveFp, "本机 devinfo 根公钥");
+            if (matchedKey == null) return false;
+        }
+
+        // 3) 备份当前槽位 init_boot，并用 avbroot 解包得到实时 init_boot.toml + raw
+        store.ensureDirs();
+        store.clearSuMarkersFrom(1);
+
+        String initDev = resolveDeviceNode("init_boot", live.slot);
+        long initSize = ops.deviceSize(initDev);
+        if (initSize <= 0) {
+            ui.log("✗ 无法读取 init_boot 分区大小: " + initDev);
+            return false;
+        }
+        String backupDir = sharedBase + "/su_backup_"
+                + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        if (!ops.mkdirs(backupDir)) {
+            ui.log("✗ 无法创建备份目录: " + backupDir);
+            return false;
+        }
+        String backupPath = backupDir + "/init_boot_before_su.img";
+        DeviceOps.OpResult dumpRes = ops.dumpDeviceToFile(initDev, backupPath);
+        if (!dumpRes.ok || ops.fileSize(backupPath) != initSize) {
+            ui.log("✗ 备份当前 init_boot 失败: " + dumpRes.message);
+            return false;
+        }
+        ui.log("✓ 已备份当前 init_boot (" + initDev + ", " + initSize + " B) → " + backupPath);
+
+        File tmpInit = File.createTempFile("avb_su_init_", ".img", cacheDir);
+        File tmpRaw = File.createTempFile("avb_su_raw_", ".img", cacheDir);
+        File tmpClean = File.createTempFile("avb_su_clean_", ".img", cacheDir);
+        boolean cleanExported = false;
+        String cleanSha = "";
+        try {
+            DeviceOps.OpResult cp = ops.copySharedToPrivate(backupPath, tmpInit);
+            if (!cp.ok || tmpInit.length() != initSize) {
+                ui.log("✗ 复制 init_boot 备份到私有目录失败: " + cp.message);
+                return false;
+            }
+            avb.unpackAppended(tmpInit, store.suLiveInitBootTomlFile(), tmpRaw);
+            ui.log("✓ 原版 avbroot 已解包当前 init_boot（裸镜像 " + tmpRaw.length() + " B）");
+
+            // 4) 尝试自动剥离旧 SU 补丁还原干净 init_boot
+            try {
+                AvbBackend.CleanInitBootResult cr = avb.stripSuFromInitBootRaw(tmpRaw, tmpClean);
+                ui.log("✓ " + cr.detail);
+                WorkflowState.writeBytesAtomic(store.suCleanInitBootRawFile(), WorkflowState.readBytes(tmpClean));
+                DeviceOps.OpResult expRes = ops.copyPrivateToShared(store.suCleanInitBootRawFile(), suCleanRawFile());
+                if (expRes.ok && ops.fileSize(suCleanRawFile()) == tmpClean.length()) {
+                    cleanExported = true;
+                    cleanSha = WorkflowState.sha256Local(store.suCleanInitBootRawFile());
+                    ui.log("✓ 已导出干净 init_boot 裸镜像: " + suCleanRawFile() + " (" + tmpClean.length() + " B)");
+                } else {
+                    ui.log("⚠ 导出干净镜像到共享目录失败: " + expRes.message);
+                }
+            } catch (AvbBackend.AvbBackendException stripErr) {
+                ui.log("⚠ " + stripErr.getMessage());
+                ui.log("  仍可继续：请使用原厂未修改的 init_boot.img 交给新 SU 管理器修补，再进入第 ② 步选择产物。");
+            }
+        } finally {
+            safeDelete(tmpInit);
+            safeDelete(tmpRaw);
+            safeDelete(tmpClean);
+        }
+
+        Map<String, String> m = new LinkedHashMap<String, String>();
+        m.put("schema_version", WorkflowState.SCHEMA_VERSION);
+        live.writeTo(m);
+        m.put("devinfo_fp_sha256", liveFp);
+        m.put("init_boot_size", Long.toString(initSize));
+        m.put("backup_path", backupPath);
+        m.put("clean_exported", Boolean.toString(cleanExported));
+        if (!cleanSha.isEmpty()) m.put("clean_sha256", cleanSha);
+        m.put("time", now());
+        store.writeMarker("su_s1_ok", m);
+
+        ui.log("");
+        ui.log("【下一步】");
+        if (cleanExported) {
+            ui.log("· 升级/换 SU：用新 SU 管理器修补 " + suCleanRawFile() + "（KMI 选 android13-5.15），再点「② 选择新 SU 补丁并重签」");
+            ui.log("· 彻底去 Root：直接在「②」里选「使用刚导出的干净 init_boot（无 Root）」即可");
+        } else {
+            ui.log("· 请使用原厂未修改的 init_boot.img 交给新 SU 管理器修补，再点「② 选择新 SU 补丁并重签」");
+        }
+        return true;
+    }
+
+    /** SU-②：接收用户选择的新 SU 补丁（或原厂/干净 init_boot），用匹配 devinfo 的同把私钥重签并离线校验 */
+    public boolean runSuStepSignPatched(File chosenImageFile) throws Exception {
+        ActiveRun run = tryAcquireOperation("SU-② 重签新 init_boot");
+        if (run == null) return false;
+        try {
+            if (rejectIfFlashIncomplete("SU-② 重签新 init_boot")) return false;
+            return runSuStepSignPatchedLocked(chosenImageFile);
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runSuStepSignPatchedLocked(File chosenImageFile) throws Exception {
+        clearAbort();
+        ui.log("========== [SU 模式] ② 重签新 init_boot ==========");
+        if (!ops.isRoot()) {
+            ui.log("✗ 没有 root 权限");
+            return false;
+        }
+        if (chosenImageFile == null || !chosenImageFile.isFile()) {
+            ui.log("✗ 未选择有效的镜像文件");
+            return false;
+        }
+        SuUiState su = computeSuUiState();
+        if (!su.done[0]) {
+            ui.log("✗ 请先完成 SU-① 核对本机密钥与备份");
+            return false;
+        }
+        Map<String, String> su1 = store.readMarker("su_s1_ok");
+        WorkflowState.DeviceIdentity live = WorkflowState.DeviceIdentity.readLive(ops);
+        String expectedFp = su1.get("devinfo_fp_sha256");
+        long initSize = Long.parseLong(su1.get("init_boot_size"));
+
+        // 二次核对实时 devinfo 公钥未变更且私钥配套
+        String devinfoNode = resolveDeviceNode("devinfo", live.slot);
+        byte[] liveDevinfo = ops.readBlocks(devinfoNode, 0, (int) (ops.deviceSize(devinfoNode) / 4096L));
+        byte[] livePkmd = DevInfo.extractPublicKey(liveDevinfo);
+        if (!expectedFp.equals(WorkflowState.sha256Hex(livePkmd))) {
+            ui.log("✗ 实时 devinfo 根公钥与 ① 记录不一致，请重跑 ①");
+            return false;
+        }
+        KeyMaterial key = loadAndVerifyExistingKey(expectedFp, "本机 devinfo 根公钥");
+        if (key == null) return false;
+
+        store.clearSuMarkersFrom(2);
+
+        File tmpRaw = File.createTempFile("avb_su_in_raw_", ".img", cacheDir);
+        File tmpUnusedToml = File.createTempFile("avb_su_in_toml_", ".toml", cacheDir);
+        File tmpPem = writeTempPrivatePem(key.pemText);
+        File tmpPkmd = writeTempPrivateBytes("avb_su_pkmd_", ".bin", key.pkmd);
+        File tmpOut = File.createTempFile("avb_su_signed_", ".img", cacheDir);
+        try {
+            // 若用户选的是带 AVB footer 的完整 8MB 原厂 init_boot.img，自动解包取裸镜像
+            long chosenLen = chosenImageFile.length();
+            boolean hasAvbFooter = false;
+            if (chosenLen >= 64) {
+                byte[] tail = readSlice(chosenImageFile, chosenLen - 64L, 64);
+                hasAvbFooter = (tail[0] == 'A' && tail[1] == 'V' && tail[2] == 'B' && tail[3] == 'f');
+            }
+            File rawToPack;
+            if (hasAvbFooter) {
+                ui.log("检测到所选镜像带有 AVB footer，自动解包提取裸镜像…");
+                avb.unpackAppended(chosenImageFile, tmpUnusedToml, tmpRaw);
+                rawToPack = tmpRaw;
+            } else {
+                rawToPack = chosenImageFile;
+            }
+
+            long rawLen = rawToPack.length();
+            if (rawLen < 1048576L || rawLen > initSize - 65536L) {
+                ui.log("✗ 裸镜像大小异常: " + rawLen + " B（应介于 1 MB 与 " + (initSize - 65536L) + " B 之间）");
+                return false;
+            }
+            byte[] head = readFilePrefix(rawToPack, 8);
+            if (head == null || head.length < 8
+                    || !"ANDROID!".equals(new String(head, 0, 8, StandardCharsets.US_ASCII))) {
+                ui.log("✗ 所选文件不是有效的 Android boot/init_boot 镜像（缺少 ANDROID! 魔数）");
+                return false;
+            }
+
+            ui.log("调用原版 avbroot 使用同把私钥重打包 init_boot（裸镜像 " + rawLen + " B）…");
+            avb.packAppended(store.suLiveInitBootTomlFile(), rawToPack, tmpOut, tmpPem);
+            if (tmpOut.length() != initSize) {
+                ui.log("✗ 重签输出大小与分区不符: " + tmpOut.length() + " != " + initSize);
+                return false;
+            }
+            avb.verifyImage(tmpOut, tmpPkmd);
+            ui.log("✓ 原版 avbroot avb verify 校验通过");
+
+            WorkflowState.writeBytesAtomic(store.suStagedInitBootFile(), WorkflowState.readBytes(tmpOut));
+            String stagedSha = WorkflowState.sha256Local(store.suStagedInitBootFile());
+            String exportPath = signedDir + "/init_boot_su_signed.img";
+            ops.copyPrivateToShared(store.suStagedInitBootFile(), exportPath);
+
+            Map<String, String> m = new LinkedHashMap<String, String>();
+            m.put("schema_version", WorkflowState.SCHEMA_VERSION);
+            live.writeTo(m);
+            m.put("devinfo_fp_sha256", expectedFp);
+            m.put("init_boot_size", Long.toString(initSize));
+            m.put("staged_sha256", stagedSha);
+            m.put("raw_size", Long.toString(rawLen));
+            m.put("time", now());
+            store.writeMarker("su_s2_ok", m);
+
+            ui.log("✓ 新 init_boot 已重签并锁定（sha256=" + stagedSha.substring(0, 16) + "…）");
+            ui.log("  同步导出: " + exportPath);
+            ui.log("✓ SU-② 完成 —— 可以点「③ 单刷 init_boot 并真机校验」");
+            return true;
+        } catch (Exception e) {
+            ui.log("✗ 重签新 init_boot 失败: " + e.getMessage());
+            return false;
+        } finally {
+            safeDelete(tmpRaw);
+            safeDelete(tmpUnusedToml);
+            safeDelete(tmpPem);
+            safeDelete(tmpPkmd);
+            safeDelete(tmpOut);
+        }
+    }
+
+    /** SU-③：仅刷入 init_boot_<slot>、回读 SHA-256 并运行 avbroot avb verify-device，通过后提示无损重启 */
+    public boolean runSuStepFlashAndVerify() throws Exception {
+        ActiveRun run = tryAcquireOperation("SU-③ 单刷 init_boot 并真机校验");
+        if (run == null) return false;
+        try {
+            if (rejectIfFlashIncomplete("SU-③ 单刷 init_boot 并真机校验")) return false;
+            return runSuStepFlashAndVerifyLocked();
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    private boolean runSuStepFlashAndVerifyLocked() throws Exception {
+        clearAbort();
+        ui.log("========== [SU 模式] ③ 单刷 init_boot 并真机校验 ==========");
+        if (!ops.isRoot()) {
+            ui.log("✗ 没有 root 权限");
+            return false;
+        }
+        SuUiState su = computeSuUiState();
+        if (!su.done[1]) {
+            ui.log("✗ 请先完成 SU-② 重签新 init_boot");
+            return false;
+        }
+        Map<String, String> su2 = store.readMarker("su_s2_ok");
+        WorkflowState.DeviceIdentity live = WorkflowState.DeviceIdentity.readLive(ops);
+        String expectedFp = su2.get("devinfo_fp_sha256");
+        String expectedSha = su2.get("staged_sha256");
+        long initSize = Long.parseLong(su2.get("init_boot_size"));
+        File staged = store.suStagedInitBootFile();
+
+        if (!expectedSha.equals(WorkflowState.sha256Local(staged)) || staged.length() != initSize) {
+            ui.log("✗ 私有暂存 init_boot 摘要或大小异常，请重跑 SU-②");
+            return false;
+        }
+
+        String devinfoNode = resolveDeviceNode("devinfo", live.slot);
+        byte[] liveDevinfo = ops.readBlocks(devinfoNode, 0, (int) (ops.deviceSize(devinfoNode) / 4096L));
+        byte[] livePkmd = DevInfo.extractPublicKey(liveDevinfo);
+        if (!expectedFp.equals(WorkflowState.sha256Hex(livePkmd))) {
+            ui.log("✗ 本机 devinfo 根公钥已变化，已中止（零写入）");
+            return false;
+        }
+
+        File tmpPkmd = writeTempPrivateBytes("avb_su_flash_pkmd_", ".bin", livePkmd);
+        try {
+            avb.verifyImage(staged, tmpPkmd);
+            String initDev = resolveDeviceNode("init_boot", live.slot);
+            if (ops.deviceSize(initDev) != initSize) {
+                ui.log("✗ 目标分区大小不匹配: " + initDev);
+                return false;
+            }
+
+            String confirmMsg = "目标设备：" + live.summary() + "\n"
+                    + "目标分区：" + initDev + "（仅刷写此单个分区，其余 7 个分区不动）\n"
+                    + "签名公钥指纹：" + expectedFp.substring(0, 12) + "（已核对与本机 devinfo 一致）\n\n"
+                    + "✓ 同 Key 更新/更换 SU 管理器不会触发清 data，数据完整保留。\n"
+                    + "写入后将回读 SHA-256 并运行原版 avbroot avb verify-device 真机全链核验。";
+            if (!ui.confirmCountdown("SU-③ 危险性确认 · 仅刷写 init_boot", confirmMsg, "确认写入 init_boot")) {
+                ui.log("✗ 已取消，未写入任何分区");
+                return false;
+            }
+
+            ui.log("→ 写入 init_boot → " + initDev);
+            DeviceOps.FlashStepResult wr = ops.flashFileToDevice(staged, initDev);
+            ui.log("  阶段状态(init_boot): " + wr.stageSummary());
+            if (!wr.allOk()) {
+                ui.log("✗ 写入或同步失败: " + wr.message);
+                return false;
+            }
+
+            String devSha = ops.sha256Device(initDev, initSize);
+            if (!expectedSha.equals(devSha)) {
+                ui.log("✗ 回读 SHA-256 不一致！");
+                ui.log("  预期: " + expectedSha);
+                ui.log("  实际: " + devSha);
+                return false;
+            }
+            ui.log("✓ 回读一致 init_boot (" + initDev + ")");
+
+            ui.log("— 原版 avbroot 实机全链核验（avbroot avb verify-device）—");
+            DeviceOps.OpResult dv = ops.runAvbrootVerifyDevice(avb.binaryPath(), tmpPkmd);
+            if (!dv.ok) {
+                ui.log("✗ 实机 avbroot verify-device 未通过，请勿直接重启！请重刷或恢复备份:");
+                ui.log("  " + dv.message);
+                return false;
+            }
+            ui.log("✓ 原版 avbroot 实机块设备全链校验通过！");
+
+            Map<String, String> m = new LinkedHashMap<String, String>();
+            m.put("schema_version", WorkflowState.SCHEMA_VERSION);
+            live.writeTo(m);
+            m.put("staged_sha256", expectedSha);
+            m.put("time", now());
+            store.writeMarker("su_s3_ok", m);
+
+            if (ui.confirmReboot("SU 更新完成 · 立即重启？",
+                    "✓ 新 init_boot 已写入并通过原版 avbroot 真机全链校验。\n\n"
+                            + "因为仍使用同一把 AVB 信任根私钥，本次重启不会清 data，开机后会直接进入系统。")) {
+                ui.log("重启中…");
+                ops.reboot();
+            } else {
+                ui.log("✓ 已刷入并校验通过，稍后手动重启即可生效");
+            }
+            return true;
+        } finally {
+            safeDelete(tmpPkmd);
+        }
     }
 
     // ------------------------------------------------------------ ① 备份当前分区

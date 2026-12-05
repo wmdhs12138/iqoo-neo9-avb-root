@@ -179,6 +179,229 @@ public final class AvbrootCli implements AvbBackend {
         }
     }
 
+    @Override
+    public CleanInitBootResult stripSuFromInitBootRaw(File rawInitBootImg, File outCleanRawImg)
+            throws AvbBackendException {
+        ensureExecutable();
+        File workDir = null;
+        try {
+            if (workTmpDir != null && !workTmpDir.exists()) {
+                workTmpDir.mkdirs();
+            }
+            workDir = Files.createTempDirectory(workTmpDir != null ? workTmpDir.toPath() : null, "avb_strip_").toFile();
+            File bootToml = new File(workDir, "boot.toml");
+            String ramdiskPrefix = new File(workDir, "ramdisk.img.").getAbsolutePath();
+
+            ExecResult bUnpack = runInDir(workDir, "boot", "unpack",
+                    "-i", rawInitBootImg.getAbsolutePath(),
+                    "--output-header", bootToml.getAbsolutePath(),
+                    "--output-ramdisk-prefix", ramdiskPrefix,
+                    "-q");
+            if (bUnpack.code != 0) {
+                throw new AvbBackendException("解包 init_boot 失败（请使用原厂未修改的 init_boot.img）: " + bUnpack.combined());
+            }
+            File ramdisk0 = new File(workDir, "ramdisk.img.0");
+            if (!ramdisk0.isFile()) {
+                throw new AvbBackendException("init_boot 中未找到 ramdisk.img.0，请使用原厂未修改的 init_boot.img");
+            }
+
+            File cpioToml = new File(workDir, "cpio.toml");
+            File cpioTree = new File(workDir, "cpio_tree");
+            ExecResult cUnpack = runInDir(workDir, "cpio", "unpack",
+                    "-i", ramdisk0.getAbsolutePath(),
+                    "--output-info", cpioToml.getAbsolutePath(),
+                    "--output-tree", cpioTree.getAbsolutePath(),
+                    "-q");
+            if (cUnpack.code != 0) {
+                throw new AvbBackendException("解包 ramdisk cpio 失败（请使用原厂未修改的 init_boot.img）: " + cUnpack.combined());
+            }
+
+            String tomlText = new String(Files.readAllBytes(cpioToml.toPath()), StandardCharsets.UTF_8);
+            CpioStripPlan plan = analyzeAndRewriteCpioToml(tomlText);
+            if ("ALREADY_CLEAN".equals(plan.status)) {
+                Files.copy(rawInitBootImg.toPath(), outCleanRawImg.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                return new CleanInitBootResult("ALREADY_CLEAN", plan.detail);
+            }
+
+            // 还原原厂 init 文件到 cpio_tree/init
+            File backupInit = new File(cpioTree, plan.backupInitRelPath);
+            File targetInit = new File(cpioTree, "init");
+            if (!backupInit.isFile()) {
+                throw new AvbBackendException("缺少原厂 init 备份文件(" + plan.backupInitRelPath
+                        + ")，请使用原厂未修改的 init_boot.img");
+            }
+            Files.copy(backupInit.toPath(), targetInit.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+
+            Files.write(cpioToml.toPath(), plan.rewrittenToml.getBytes(StandardCharsets.UTF_8));
+            File newRamdisk0 = new File(workDir, "ramdisk_clean.img.0");
+            ExecResult cPack = runInDir(workDir, "cpio", "pack",
+                    "--input-info", cpioToml.getAbsolutePath(),
+                    "--input-tree", cpioTree.getAbsolutePath(),
+                    "-o", newRamdisk0.getAbsolutePath(),
+                    "-q");
+            if (cPack.code != 0) {
+                throw new AvbBackendException("重打包干净 ramdisk 失败: " + cPack.combined());
+            }
+            Files.move(newRamdisk0.toPath(), ramdisk0.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+
+            ExecResult bPack = runInDir(workDir, "boot", "pack",
+                    "--input-header", bootToml.getAbsolutePath(),
+                    "--input-ramdisk-prefix", ramdiskPrefix,
+                    "-o", outCleanRawImg.getAbsolutePath(),
+                    "-q");
+            if (bPack.code != 0) {
+                throw new AvbBackendException("重打包干净 init_boot 失败: " + bPack.combined());
+            }
+            return new CleanInitBootResult(plan.status, plan.detail);
+        } catch (AvbBackendException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new AvbBackendException("自动剥离 SU 补丁失败（请使用原厂未修改的 init_boot.img）: " + e.getMessage(), e);
+        } finally {
+            deleteRecursive(workDir);
+        }
+    }
+
+    private static final class CpioStripPlan {
+        final String status;
+        final String detail;
+        final String backupInitRelPath;
+        final String rewrittenToml;
+
+        CpioStripPlan(String status, String detail, String backupInitRelPath, String rewrittenToml) {
+            this.status = status;
+            this.detail = detail;
+            this.backupInitRelPath = backupInitRelPath;
+            this.rewrittenToml = rewrittenToml;
+        }
+    }
+
+    static CpioStripPlan analyzeAndRewriteCpioToml(String toml) throws AvbBackendException {
+        String[] rawLines = toml.split("\n", -1);
+        List<List<String>> sections = new ArrayList<List<String>>();
+        List<String> current = new ArrayList<String>();
+        sections.add(current);
+        for (int i = 0; i < rawLines.length; i++) {
+            String line = rawLines[i];
+            if (line.trim().startsWith("[")) {
+                current = new ArrayList<String>();
+                sections.add(current);
+            }
+            current.add(line);
+        }
+
+        boolean hasInitReal = false;
+        boolean hasKsuMarkers = false;
+        boolean hasMagiskBackupInit = false;
+        boolean hasMagiskMarkers = false;
+
+        for (int s = 0; s < sections.size(); s++) {
+            List<String> sec = sections.get(s);
+            if (sec.isEmpty() || !"[[entries]]".equals(sec.get(0).trim())) continue;
+            String path = extractEntryPath(sec);
+            if (path == null) continue;
+            if ("init.real".equals(path)) hasInitReal = true;
+            if ("kernelsu.ko".equals(path) || "ksu_config".equals(path) || "ksuinit".equals(path)) {
+                hasKsuMarkers = true;
+            }
+            if (".backup/init".equals(path)) hasMagiskBackupInit = true;
+            if (".backup".equals(path) || path.startsWith(".backup/")
+                    || "overlay.d".equals(path) || path.startsWith("overlay.d/")
+                    || "magisk32.xz".equals(path) || "magisk64.xz".equals(path) || "stub.xz".equals(path)) {
+                hasMagiskMarkers = true;
+            }
+        }
+
+        if ((hasInitReal && hasMagiskBackupInit)
+                || (hasKsuMarkers && !hasInitReal)
+                || (hasMagiskMarkers && !hasMagiskBackupInit)) {
+            throw new AvbBackendException("检测到多重叠加修补或缺少原厂 init 备份，无法安全自动剥离；请使用原厂未修改的 init_boot.img");
+        }
+
+        if (!hasInitReal && !hasKsuMarkers && !hasMagiskBackupInit && !hasMagiskMarkers) {
+            return new CpioStripPlan("ALREADY_CLEAN",
+                    "当前 init_boot 未检测到 SU 补丁痕迹，本身即为干净镜像", null, toml);
+        }
+
+        boolean isKsu = hasInitReal;
+        StringBuilder out = new StringBuilder(toml.length());
+        boolean firstLine = true;
+        for (int s = 0; s < sections.size(); s++) {
+            List<String> sec = sections.get(s);
+            if (sec.isEmpty()) continue;
+            if ("[[entries]]".equals(sec.get(0).trim())) {
+                String path = extractEntryPath(sec);
+                if (path != null) {
+                    if (isKsu) {
+                        if ("init".equals(path) || "kernelsu.ko".equals(path)
+                                || "ksu_config".equals(path) || "ksuinit".equals(path)) {
+                            continue;
+                        }
+                        if ("init.real".equals(path)) {
+                            rewriteEntryPath(sec, "init");
+                        }
+                    } else {
+                        if ("init".equals(path) || ".backup".equals(path)
+                                || (path.startsWith(".backup/") && !".backup/init".equals(path))
+                                || "overlay.d".equals(path) || path.startsWith("overlay.d/")
+                                || "magisk32.xz".equals(path) || "magisk64.xz".equals(path)
+                                || "stub.xz".equals(path) || "init.xz".equals(path)) {
+                            continue;
+                        }
+                        if (".backup/init".equals(path)) {
+                            rewriteEntryPath(sec, "init");
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < sec.size(); i++) {
+                if (!firstLine) out.append('\n');
+                out.append(sec.get(i));
+                firstLine = false;
+            }
+        }
+
+        if (isKsu) {
+            return new CpioStripPlan("STRIPPED_KSU",
+                    "已自动剥离 KernelSU / KernelSU-Next 补丁（恢复 init.real → init，移除 kernelsu.ko / ksu_config）",
+                    "init.real", out.toString());
+        }
+        return new CpioStripPlan("STRIPPED_MAGISK",
+                "已自动剥离 Magisk 补丁（恢复 .backup/init → init，移除 .backup / overlay.d）",
+                ".backup/init", out.toString());
+    }
+
+    private static String extractEntryPath(List<String> sec) {
+        for (int i = 1; i < sec.size(); i++) {
+            String v = parseTomlStringValue(sec.get(i).trim(), "path");
+            if (v != null) return v;
+        }
+        return null;
+    }
+
+    private static void rewriteEntryPath(List<String> sec, String newPath) {
+        for (int i = 1; i < sec.size(); i++) {
+            if (parseTomlStringValue(sec.get(i).trim(), "path") != null) {
+                sec.set(i, "path = \"" + newPath + "\"");
+                return;
+            }
+        }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (int i = 0; i < children.length; i++) deleteRecursive(children[i]);
+            }
+        }
+        f.delete();
+    }
+
     // ------------------------------------------------------------ TOML ChainPartition 改写
 
     /**
@@ -353,6 +576,10 @@ public final class AvbrootCli implements AvbBackend {
     }
 
     private ExecResult run(String... args) throws AvbBackendException {
+        return runInDir(null, args);
+    }
+
+    private ExecResult runInDir(File workDir, String... args) throws AvbBackendException {
         List<String> argv = new ArrayList<String>(args.length + 1);
         argv.add(binary.getAbsolutePath());
         for (int i = 0; i < args.length; i++) {
@@ -360,6 +587,7 @@ public final class AvbrootCli implements AvbBackend {
         }
         try {
             ProcessBuilder pb = new ProcessBuilder(argv);
+            if (workDir != null) pb.directory(workDir);
             pb.environment().put("NO_COLOR", "1");
             Process p = pb.start();
             final ByteArrayOutputStream errBuf = new ByteArrayOutputStream();

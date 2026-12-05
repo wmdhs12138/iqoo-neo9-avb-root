@@ -49,6 +49,8 @@ public class MainActivity extends Activity {
 
     static final int COUNTDOWN_SEC = 10;
     private static final int REQ_IMPORT_KEY = 3001;
+    private static final int REQ_SU_IMPORT_KEY = 3002;
+    private static final int REQ_SU_PICK_IMG = 3003;
 
     // 配色系统（浅色卡片 + 深色终端日志）
     private static final int C_BG = 0xFFF4F6FA;
@@ -95,11 +97,32 @@ public class MainActivity extends Activity {
             "全部校验通过后重启（首次换 key 需清 data）"
     };
 
+    static final String[] SU_STEP_TITLES = {
+            "核对密钥并导出干净 init_boot",
+            "选择新 SU 补丁并重签",
+            "单刷 init_boot 并真机校验"
+    };
+
+    static final String[] SU_STEP_SUBTITLES = {
+            "校验本机 devinfo 根公钥，自动剥离旧 KSU / Magisk",
+            "支持 KernelSU / Next / Magisk 或干净无 Root 镜像",
+            "仅写入 init_boot_<slot>，同 Key 不会清 data"
+    };
+
     private TextView envBadgeView;
     private TextView deviceSummaryView;
     private TextView progressLabelView;
     private ProgressBar progressBar;
+    private TextView tabFullBtn;
+    private TextView tabSuBtn;
+    private LinearLayout fullStepsBox;
+    private LinearLayout suStepsBox;
+    private TextView suHintBanner;
     private StepCard[] stepCards;
+    private StepCard[] suStepCards;
+    private int activeTab = 0; // 0=首次完整刷写, 1=升级/更换SU
+    private FlashEngine.UiState lastUiState;
+    private FlashEngine.SuUiState lastSuUiState;
     private TextView stopBtn;
     private TextView logView;
     private ScrollView logScroll;
@@ -182,6 +205,75 @@ public class MainActivity extends Activity {
                 }
                 return sb.toString();
             }
+        }
+
+        void launchSuPrepare(final String importedPemOrNull) {
+            runWorker("avbflash-su-prep", new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        engine.runSuStepPrepare(importedPemOrNull);
+                    } catch (Exception e) {
+                        log("✗ 异常：" + e);
+                    }
+                }
+            });
+        }
+
+        void launchSuSign(final File imgFile, final boolean deleteAfter) {
+            runWorker("avbflash-su-sign", new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        engine.runSuStepSignPatched(imgFile);
+                    } catch (Exception e) {
+                        log("✗ 异常：" + e);
+                    } finally {
+                        if (deleteAfter && imgFile != null && imgFile.exists()) {
+                            imgFile.delete();
+                        }
+                    }
+                }
+            });
+        }
+
+        void launchSuFlash() {
+            runWorker("avbflash-su-flash", new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        engine.runSuStepFlashAndVerify();
+                    } catch (Exception e) {
+                        log("✗ 异常：" + e);
+                    }
+                }
+            });
+        }
+
+        private void runWorker(String threadName, final Runnable body) {
+            synchronized (lock) {
+                if (busy || engine.isOperationRunning()) {
+                    String active = engine.activeOperationName();
+                    log("正在执行" + (active.isEmpty() ? "" : "「" + active + "」") + "，请等待完成…");
+                    return;
+                }
+                busy = true;
+            }
+            refreshSteps();
+            engine.clearAbort();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        body.run();
+                    } finally {
+                        synchronized (lock) {
+                            busy = false;
+                        }
+                        refreshSteps();
+                    }
+                }
+            }, threadName).start();
         }
 
         void launchImportKey(final String pemText) {
@@ -274,6 +366,7 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     final FlashEngine.UiState st = engine.computeUiState();
+                    final FlashEngine.SuUiState suSt = engine.computeSuUiState();
                     final boolean showIncompleteLog;
                     synchronized (lock) {
                         if (st.flashIncomplete && !loggedIncompleteOnce
@@ -294,7 +387,7 @@ public class MainActivity extends Activity {
                         public void run() {
                             MainActivity a = attached;
                             if (a != null && !a.isFinishing() && !a.isDestroyed()) {
-                                a.applyUiState(st);
+                                a.applyAllUiState(st, suSt);
                             }
                         }
                     });
@@ -359,23 +452,57 @@ public class MainActivity extends Activity {
         // 1) 顶部标题与状态总览卡
         page.addView(buildHeaderCard());
 
-        // 2) 中部六步流程卡片区（小屏支持滚动）
+        // 1.5) 双模式切换栏（首次完整刷写 / 升级更换 SU）
+        LinearLayout tabBar = buildTabBar();
+        LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tabLp.topMargin = dp(8);
+        page.addView(tabBar, tabLp);
+
+        // 2) 中部流程卡片区（小屏支持滚动）
         ScrollView stepsScroll = new ScrollView(this);
         stepsScroll.setVerticalScrollBarEnabled(false);
-        LinearLayout stepsBox = new LinearLayout(this);
-        stepsBox.setOrientation(LinearLayout.VERTICAL);
-        stepsBox.setPadding(0, dp(8), 0, dp(4));
+        LinearLayout stepsHost = new LinearLayout(this);
+        stepsHost.setOrientation(LinearLayout.VERTICAL);
+        stepsHost.setPadding(0, dp(8), 0, dp(4));
 
+        fullStepsBox = new LinearLayout(this);
+        fullStepsBox.setOrientation(LinearLayout.VERTICAL);
         stepCards = new StepCard[6];
         for (int i = 0; i < 6; i++) {
-            StepCard card = buildStepCard(i);
+            StepCard card = buildStepCard(i, STEP_TITLES[i], STEP_SUBTITLES[i]);
             stepCards[i] = card;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.bottomMargin = dp(8);
-            stepsBox.addView(card.root, lp);
+            fullStepsBox.addView(card.root, lp);
         }
-        stepsScroll.addView(stepsBox);
+        stepsHost.addView(fullStepsBox);
+
+        suStepsBox = new LinearLayout(this);
+        suStepsBox.setOrientation(LinearLayout.VERTICAL);
+        suStepsBox.setVisibility(View.GONE);
+
+        suHintBanner = new TextView(this);
+        suHintBanner.setTextSize(11.5f);
+        suHintBanner.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintLp.bottomMargin = dp(8);
+        suStepsBox.addView(suHintBanner, hintLp);
+
+        suStepCards = new StepCard[3];
+        for (int i = 0; i < 3; i++) {
+            StepCard card = buildStepCard(i, SU_STEP_TITLES[i], SU_STEP_SUBTITLES[i]);
+            suStepCards[i] = card;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = dp(8);
+            suStepsBox.addView(card.root, lp);
+        }
+        stepsHost.addView(suStepsBox);
+
+        stepsScroll.addView(stepsHost);
 
         LinearLayout.LayoutParams stepsLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.15f);
@@ -402,7 +529,26 @@ public class MainActivity extends Activity {
         stepCards[4].root.setOnClickListener(new Click(session, Click.FLASH));
         stepCards[5].root.setOnClickListener(new Click(session, Click.REBOOT));
 
-        applyUiState(new FlashEngine.UiState());
+        suStepCards[0].root.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showSuPrepareKeyChooser();
+            }
+        });
+        suStepCards[1].root.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showSuImageChooser();
+            }
+        });
+        suStepCards[2].root.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                session.launchSuFlash();
+            }
+        });
+
+        applyAllUiState(new FlashEngine.UiState(), new FlashEngine.SuUiState());
         session.attach(this);
     }
 
@@ -496,7 +642,73 @@ public class MainActivity extends Activity {
         return card;
     }
 
-    private StepCard buildStepCard(int index) {
+    private LinearLayout buildTabBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBackground(roundedRect(0xFFE2E8F0, dp(10), 0, 0));
+        bar.setPadding(dp(3), dp(3), dp(3), dp(3));
+
+        tabFullBtn = makeTabButton("首次完整刷写（6步）");
+        tabSuBtn = makeTabButton("升级 / 更换 SU");
+
+        tabFullBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab(0);
+            }
+        });
+        tabSuBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab(1);
+            }
+        });
+
+        bar.addView(tabFullBtn, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(tabSuBtn, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return bar;
+    }
+
+    private TextView makeTabButton(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(8), dp(7), dp(8), dp(7));
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        return tv;
+    }
+
+    private void switchTab(int tab) {
+        activeTab = tab;
+        if (fullStepsBox != null) fullStepsBox.setVisibility(tab == 0 ? View.VISIBLE : View.GONE);
+        if (suStepsBox != null) suStepsBox.setVisibility(tab == 1 ? View.VISIBLE : View.GONE);
+        updateTabBarStyle();
+        if (lastUiState != null && lastSuUiState != null) {
+            applyAllUiState(lastUiState, lastSuUiState);
+        }
+    }
+
+    private void updateTabBarStyle() {
+        if (tabFullBtn == null || tabSuBtn == null) return;
+        if (activeTab == 0) {
+            tabFullBtn.setBackground(roundedRect(C_CARD, dp(8), 0, 0));
+            tabFullBtn.setTextColor(C_ACCENT);
+            tabSuBtn.setBackground(null);
+            tabSuBtn.setTextColor(C_TEXT_SECONDARY);
+        } else {
+            tabSuBtn.setBackground(roundedRect(C_CARD, dp(8), 0, 0));
+            tabSuBtn.setTextColor(C_ACCENT);
+            tabFullBtn.setBackground(null);
+            tabFullBtn.setTextColor(C_TEXT_SECONDARY);
+        }
+    }
+
+    private StepCard buildStepCard(int index, String titleText, String subtitleText) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.HORIZONTAL);
         card.setGravity(Gravity.CENTER_VERTICAL);
@@ -519,7 +731,7 @@ public class MainActivity extends Activity {
         textCol.setOrientation(LinearLayout.VERTICAL);
 
         TextView titleView = new TextView(this);
-        titleView.setText(STEP_TITLES[index]);
+        titleView.setText(titleText);
         titleView.setTextSize(14f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setSingleLine(true);
@@ -527,7 +739,7 @@ public class MainActivity extends Activity {
         textCol.addView(titleView);
 
         TextView subtitleView = new TextView(this);
-        subtitleView.setText(STEP_SUBTITLES[index]);
+        subtitleView.setText(subtitleText);
         subtitleView.setTextSize(11f);
         subtitleView.setPadding(0, dp(2), 0, 0);
         subtitleView.setMaxLines(2);
@@ -655,11 +867,64 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private void showSuPrepareKeyChooser() {
+        if (isFinishing() || isDestroyed()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("SU-① 核对本机密钥并导出干净 init_boot")
+                .setMessage("本功能仅更新 init_boot_<slot>（同 Key 不会清 data）。\n"
+                        + "将校验私钥与本机 devinfo 根公钥一致，并自动剥离当前 init_boot 里的旧 SU 补丁。")
+                .setPositiveButton("使用已有私钥", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        session.launchSuPrepare(null);
+                    }
+                })
+                .setNeutralButton("从文件导入私钥", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("*/*");
+                        startActivityForResult(intent, REQ_SU_IMPORT_KEY);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showSuImageChooser() {
+        if (isFinishing() || isDestroyed()) return;
+        final File cleanFile = session.engine.privateStore().suCleanInitBootRawFile();
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("SU-② 选择新 init_boot 镜像并重签")
+                .setMessage("请选择由新 SU 管理器（KernelSU / Next / Magisk）修补好的镜像，或直接选择原厂未修改的 init_boot.img。")
+                .setPositiveButton("从文件选择镜像", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("*/*");
+                        startActivityForResult(intent, REQ_SU_PICK_IMG);
+                    }
+                })
+                .setNegativeButton("取消", null);
+        if (cleanFile.isFile()) {
+            b.setNeutralButton("用刚导出的干净版（去 Root）", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    session.launchSuSign(cleanFile, false);
+                }
+            });
+        }
+        b.show();
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_IMPORT_KEY && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            Uri uri = data.getData();
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if (requestCode == REQ_IMPORT_KEY || requestCode == REQ_SU_IMPORT_KEY) {
             try {
                 InputStream in = getContentResolver().openInputStream(uri);
                 if (in == null) {
@@ -680,13 +945,53 @@ public class MainActivity extends Activity {
                         buf.write(tmp, 0, n);
                     }
                     String pemText = new String(buf.toByteArray(), StandardCharsets.UTF_8);
-                    session.launchImportKey(pemText);
+                    if (requestCode == REQ_IMPORT_KEY) {
+                        session.launchImportKey(pemText);
+                    } else {
+                        session.launchSuPrepare(pemText);
+                    }
                 } finally {
                     in.close();
                 }
             } catch (Exception e) {
                 session.log("✗ 读取私钥文件失败: " + e.getMessage());
             }
+            return;
+        }
+        if (requestCode == REQ_SU_PICK_IMG) {
+            try {
+                InputStream in = getContentResolver().openInputStream(uri);
+                if (in == null) {
+                    session.log("✗ 无法打开所选镜像文件");
+                    return;
+                }
+                File tmpImg = File.createTempFile("su_pick_", ".img", getCacheDir());
+                try {
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(tmpImg);
+                    try {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        long total = 0;
+                        while ((n = in.read(buf)) > 0) {
+                            total += n;
+                            if (total > 32L * 1024L * 1024L) {
+                                session.log("✗ 所选镜像过大（>32 MB），不是有效的 init_boot 镜像");
+                                tmpImg.delete();
+                                return;
+                            }
+                            out.write(buf, 0, n);
+                        }
+                    } finally {
+                        out.close();
+                    }
+                } finally {
+                    in.close();
+                }
+                session.launchSuSign(tmpImg, true);
+            } catch (Exception e) {
+                session.log("✗ 读取镜像文件失败: " + e.getMessage());
+            }
+            return;
         }
     }
 
@@ -748,6 +1053,92 @@ public class MainActivity extends Activity {
                     logScroll.fullScroll(View.FOCUS_DOWN);
                 }
             });
+        }
+    }
+
+    void applyAllUiState(FlashEngine.UiState st, FlashEngine.SuUiState suSt) {
+        this.lastUiState = st;
+        this.lastSuUiState = suSt;
+        updateTabBarStyle();
+        applyUiState(st);
+        applySuUiState(suSt);
+    }
+
+    private void applySuUiState(FlashEngine.SuUiState su) {
+        if (suStepCards == null || su == null) return;
+        if (suHintBanner != null) {
+            if (su.hint != null && !su.hint.isEmpty()) {
+                suHintBanner.setText("⚠ " + su.hint);
+                suHintBanner.setTextColor(su.flashIncomplete ? C_DANGER : C_WARN);
+                suHintBanner.setBackground(roundedRect(su.flashIncomplete ? C_DANGER_SOFT : C_WARN_SOFT, dp(10), 0, 0));
+            } else {
+                suHintBanner.setText("✓ 当前已处于 yellow 锁定态：仅重签并单刷 init_boot，升级或换 SU 不会清 data");
+                suHintBanner.setTextColor(C_SUCCESS);
+                suHintBanner.setBackground(roundedRect(C_SUCCESS_SOFT, dp(10), 0, 0));
+            }
+        }
+        int nextIdx = -1;
+        for (int i = 0; i < 3; i++) {
+            if (su.enabled[i] && !su.done[i]) {
+                nextIdx = i;
+                break;
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            StepCard c = suStepCards[i];
+            boolean enabled = su.enabled[i];
+            boolean done = su.done[i];
+            boolean isDanger = (i == 2);
+            boolean isNext = (i == nextIdx);
+            c.root.setEnabled(enabled);
+            c.root.setClickable(enabled);
+            if (!enabled) {
+                c.root.setBackground(roundedRect(C_CARD_DISABLED, dp(12), C_BORDER, dp(1)));
+                c.root.setElevation(0f);
+                c.numBadge.setText(done ? "✓" : Integer.toString(i + 1));
+                c.numBadge.setBackground(circle(done ? C_SUCCESS_SOFT : C_NEUTRAL_SOFT));
+                c.numBadge.setTextColor(done ? C_SUCCESS : C_TEXT_MUTED);
+                c.titleView.setTextColor(C_TEXT_MUTED);
+                c.subtitleView.setTextColor(C_TEXT_MUTED);
+                setBadge(c.statusPill, su.flashIncomplete ? "已锁定" : (done ? "已完成" : "未解锁"),
+                        C_NEUTRAL_SOFT, C_TEXT_MUTED);
+            } else if (done) {
+                c.root.setBackground(rippleRounded(C_CARD, 0x1A15803D, dp(12), 0xFFBBF7D0, dp(1)));
+                c.root.setElevation(dp(1));
+                c.numBadge.setText("✓");
+                c.numBadge.setBackground(circle(C_SUCCESS_SOFT));
+                c.numBadge.setTextColor(C_SUCCESS);
+                c.titleView.setTextColor(C_TEXT_PRIMARY);
+                c.subtitleView.setTextColor(C_TEXT_SECONDARY);
+                setBadge(c.statusPill, "已完成", C_SUCCESS_SOFT, C_SUCCESS);
+            } else if (isDanger) {
+                c.root.setBackground(rippleRounded(0xFFFFF5F5, 0x26DC2626, dp(12), 0xFFFCA5A5, dp(1)));
+                c.root.setElevation(dp(2));
+                c.numBadge.setText("3");
+                c.numBadge.setBackground(circle(C_DANGER));
+                c.numBadge.setTextColor(0xFFFFFFFF);
+                c.titleView.setTextColor(C_DANGER);
+                c.subtitleView.setTextColor(0xFF991B1B);
+                setBadge(c.statusPill, "单刷分区", C_DANGER, 0xFFFFFFFF);
+            } else if (isNext) {
+                c.root.setBackground(rippleRounded(C_CARD, 0x222563EB, dp(12), C_ACCENT, dp(1)));
+                c.root.setElevation(dp(2));
+                c.numBadge.setText(Integer.toString(i + 1));
+                c.numBadge.setBackground(circle(C_ACCENT));
+                c.numBadge.setTextColor(0xFFFFFFFF);
+                c.titleView.setTextColor(C_TEXT_PRIMARY);
+                c.subtitleView.setTextColor(C_TEXT_SECONDARY);
+                setBadge(c.statusPill, "开始", C_ACCENT, 0xFFFFFFFF);
+            } else {
+                c.root.setBackground(rippleRounded(C_CARD, 0x1A2563EB, dp(12), C_BORDER, dp(1)));
+                c.root.setElevation(dp(1));
+                c.numBadge.setText(Integer.toString(i + 1));
+                c.numBadge.setBackground(circle(C_ACCENT_SOFT));
+                c.numBadge.setTextColor(C_ACCENT);
+                c.titleView.setTextColor(C_TEXT_PRIMARY);
+                c.subtitleView.setTextColor(C_TEXT_SECONDARY);
+                setBadge(c.statusPill, "可执行", C_ACCENT_SOFT, C_ACCENT);
+            }
         }
     }
 

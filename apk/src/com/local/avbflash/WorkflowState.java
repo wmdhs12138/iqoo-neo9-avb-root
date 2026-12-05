@@ -622,6 +622,39 @@ public final class WorkflowState {
             return new File(workDir, "init_boot_patched.img");
         }
 
+        public File suLiveInitBootTomlFile() {
+            return new File(workDir, "su_live_init_boot.toml");
+        }
+
+        public File suCleanInitBootRawFile() {
+            return new File(workDir, "su_clean_init_boot_raw.img");
+        }
+
+        public File suStagedInitBootFile() {
+            return new File(workDir, "su_staged_init_boot.img");
+        }
+
+        public void clearSuMarkersFrom(int fromStep) {
+            if (fromStep <= 1) {
+                File m1 = new File(stateDir, "su_s1_ok");
+                if (m1.exists()) m1.delete();
+                File t = suLiveInitBootTomlFile();
+                if (t.exists()) t.delete();
+                File c = suCleanInitBootRawFile();
+                if (c.exists()) c.delete();
+            }
+            if (fromStep <= 2) {
+                File m2 = new File(stateDir, "su_s2_ok");
+                if (m2.exists()) m2.delete();
+                File st = suStagedInitBootFile();
+                if (st.exists()) st.delete();
+            }
+            if (fromStep <= 3) {
+                File m3 = new File(stateDir, "su_s3_ok");
+                if (m3.exists()) m3.delete();
+            }
+        }
+
         public Map<String, String> readMarker(String name) {
             String txt = readText(markerFile(name));
             return txt == null ? null : parseKv(txt);

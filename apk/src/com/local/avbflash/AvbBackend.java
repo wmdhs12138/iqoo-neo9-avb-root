@@ -56,4 +56,21 @@ public interface AvbBackend {
      * （当 imgFile 为顶层 vbmeta.img 时，avbroot 自动递归校验同目录下的全部链式子分区与内容哈希）。
      */
     void verifyImage(File imgFile, File pkmdFile) throws AvbBackendException;
+
+    final class CleanInitBootResult {
+        public final String status; // ALREADY_CLEAN | STRIPPED_KSU | STRIPPED_MAGISK
+        public final String detail;
+
+        public CleanInitBootResult(String status, String detail) {
+            this.status = status;
+            this.detail = detail;
+        }
+    }
+
+    /**
+     * 解包 init_boot 裸镜像的 ramdisk，自动检测并剥离 KernelSU/Next/SukiSU 或 Magisk 补丁，
+     * 还原出干净的原厂 init_boot 裸镜像。若已干净则原样拷贝；若遇多重修补或缺少原厂 init 备份则抛异常。
+     */
+    CleanInitBootResult stripSuFromInitBootRaw(File rawInitBootImg, File outCleanRawImg)
+            throws AvbBackendException;
 }

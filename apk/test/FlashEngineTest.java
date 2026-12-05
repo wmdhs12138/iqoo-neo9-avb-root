@@ -162,6 +162,10 @@ public final class FlashEngineTest {
                 () -> testPostDdSyncAndSetRoFailuresReportedAndStopFlash(stockKey));
         runTest("20. ③ 导入外部私钥：有效 RSA-2048 可端到端刷写；加密/非法私钥拒绝且保留原有密钥",
                 () -> testImportExternalKeyValidationAndEndToEnd(stockKey));
+        runTest("21. SU 自动剥离：KSU / Magisk 均可剥离还原原厂 init，多重叠加修补明确拦截",
+                () -> testStripSuFromInitBootRaw());
+        runTest("22. 升级/更换 SU 模式：非 yellow / 错私钥拦截，匹配私钥仅单刷 init_boot 且全链通过",
+                () -> testSuUpgradeAndSwitchEndToEnd(stockKey));
 
         System.out.println("\n==========================================");
         System.out.println("ALL " + passed + " REGRESSION TESTS PASSED ✔");
@@ -1353,6 +1357,172 @@ public final class FlashEngineTest {
             assertFalse(eng.computeUiState().enabled[4], "step 5 must remain disabled");
         } finally {
             badLenEnv.cleanup();
+        }
+    }
+
+    // =========================================================================
+    // Test 21: 自动剥离 init_boot 中的 KSU / Magisk 补丁（基于真实 avbroot boot/cpio）
+    // =========================================================================
+    private static void testStripSuFromInitBootRaw() throws Exception {
+        File dir = Files.createTempDirectory("avb_strip_test_").toFile();
+        try {
+            AvbrootCli cli = newTestAvbroot(dir);
+            byte[] origInitBytes = "ORIG_STOCK_FIRST_STAGE_INIT_ELF_PAYLOAD".getBytes(StandardCharsets.UTF_8);
+
+            // 21a: KernelSU 补丁（init.real + kernelsu.ko + ksu_config）→ 剥离后 init 还原为原厂字节
+            File ksuBoot = buildSyntheticInitBootRaw(dir, "ksu", new String[]{"init", "init.real", "kernelsu.ko", "ksu_config"},
+                    origInitBytes, "init.real");
+            File ksuClean = new File(dir, "ksu_clean.img");
+            AvbBackend.CleanInitBootResult rKsu = cli.stripSuFromInitBootRaw(ksuBoot, ksuClean);
+            assertEquals("STRIPPED_KSU", rKsu.status, "must detect and strip KSU");
+            assertTrue(extractInitFromBootRaw(dir, ksuClean, "chk_ksu", origInitBytes),
+                    "stripped KSU init_boot must restore exact original init bytes");
+
+            // 21b: Magisk 补丁（.backup/init + overlay.d + magisk64.xz）→ 剥离后 init 还原为原厂字节
+            File magiskBoot = buildSyntheticInitBootRaw(dir, "magisk",
+                    new String[]{"init", ".backup/init", ".backup/.magisk", "magisk64.xz"},
+                    origInitBytes, ".backup/init");
+            File magiskClean = new File(dir, "magisk_clean.img");
+            AvbBackend.CleanInitBootResult rMag = cli.stripSuFromInitBootRaw(magiskBoot, magiskClean);
+            assertEquals("STRIPPED_MAGISK", rMag.status, "must detect and strip Magisk");
+            assertTrue(extractInitFromBootRaw(dir, magiskClean, "chk_magisk", origInitBytes),
+                    "stripped Magisk init_boot must restore exact original init bytes");
+
+            // 21c: 干净原厂 init_boot → ALREADY_CLEAN
+            File cleanBoot = buildSyntheticInitBootRaw(dir, "clean", new String[]{"init"}, origInitBytes, "init");
+            File cleanOut = new File(dir, "already_clean.img");
+            AvbBackend.CleanInitBootResult rClean = cli.stripSuFromInitBootRaw(cleanBoot, cleanOut);
+            assertEquals("ALREADY_CLEAN", rClean.status, "clean init_boot must report ALREADY_CLEAN");
+
+            // 21d: 多重叠加修补（同时含 init.real 和 .backup/init）→ 必须拒绝并提示使用原厂未修改 init_boot.img
+            File stackedBoot = buildSyntheticInitBootRaw(dir, "stacked",
+                    new String[]{"init", "init.real", ".backup/init", "kernelsu.ko"},
+                    origInitBytes, "init.real");
+            boolean rejected = false;
+            try {
+                cli.stripSuFromInitBootRaw(stackedBoot, new File(dir, "stacked_out.img"));
+            } catch (AvbBackend.AvbBackendException ex) {
+                rejected = ex.getMessage().contains("原厂未修改的 init_boot.img");
+            }
+            assertTrue(rejected, "stacked SU patches must be rejected with clear stock init_boot message");
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
+    private static File buildSyntheticInitBootRaw(File baseDir, String tag, String[] paths,
+                                                  byte[] origInitBytes, String origInitPath) throws Exception {
+        File sub = new File(baseDir, "mk_" + tag);
+        File tree = new File(sub, "tree");
+        tree.mkdirs();
+        StringBuilder toml = new StringBuilder("format = \"Gzip\"\n");
+        int ino = 1;
+        for (int i = 0; i < paths.length; i++) {
+            String path = paths[i];
+            File f = new File(tree, path);
+            if (f.getParentFile() != null) f.getParentFile().mkdirs();
+            byte[] data = path.equals(origInitPath)
+                    ? origInitBytes
+                    : ("DUMMY_" + path).getBytes(StandardCharsets.UTF_8);
+            WorkflowState.writeBytesAtomic(f, data);
+            toml.append("\n[[entries]]\n")
+                .append("path = \"").append(path).append("\"\n")
+                .append("inode = ").append(ino++).append("\n")
+                .append("file_type = \"Regular\"\n")
+                .append("file_mode = \"750\"\n")
+                .append("nlink = 1\n");
+        }
+        File cpioToml = new File(sub, "cpio.toml");
+        WorkflowState.writeBytesAtomic(cpioToml, toml.toString().getBytes(StandardCharsets.UTF_8));
+        File ramdisk0 = new File(sub, "ramdisk.img.0");
+        runAvbrootDirect(sub, "cpio", "pack",
+                "--input-info", cpioToml.getAbsolutePath(),
+                "--input-tree", tree.getAbsolutePath(),
+                "-o", ramdisk0.getAbsolutePath(), "-q");
+
+        String bootTomlStr = "type = \"V3Through4\"\n"
+                + "os_version = 0\n"
+                + "reserved = [0, 0, 0, 0]\n"
+                + "cmdline = \"\"\n"
+                + "v4_extra = {}\n";
+        File bootToml = new File(sub, "boot.toml");
+        WorkflowState.writeBytesAtomic(bootToml, bootTomlStr.getBytes(StandardCharsets.UTF_8));
+        File outImg = new File(sub, "init_boot_raw.img");
+        runAvbrootDirect(sub, "boot", "pack",
+                "--input-header", bootToml.getAbsolutePath(),
+                "--input-ramdisk-prefix", new File(sub, "ramdisk.img.").getAbsolutePath(),
+                "-o", outImg.getAbsolutePath(), "-q");
+        return outImg;
+    }
+
+    private static boolean extractInitFromBootRaw(File baseDir, File bootImg, String tag, byte[] expectedInit) throws Exception {
+        File sub = new File(baseDir, tag);
+        sub.mkdirs();
+        File bt = new File(sub, "boot.toml");
+        runAvbrootDirect(sub, "boot", "unpack",
+                "-i", bootImg.getAbsolutePath(),
+                "--output-header", bt.getAbsolutePath(),
+                "--output-ramdisk-prefix", new File(sub, "ramdisk.img.").getAbsolutePath(), "-q");
+        File ct = new File(sub, "cpio.toml");
+        File tree = new File(sub, "tree");
+        runAvbrootDirect(sub, "cpio", "unpack",
+                "-i", new File(sub, "ramdisk.img.0").getAbsolutePath(),
+                "--output-info", ct.getAbsolutePath(),
+                "--output-tree", tree.getAbsolutePath(), "-q");
+        String cpioStr = new String(WorkflowState.readBytes(ct), StandardCharsets.UTF_8);
+        if (cpioStr.contains("kernelsu.ko") || cpioStr.contains("init.real")
+                || cpioStr.contains(".backup") || cpioStr.contains("magisk64.xz")) {
+            return false;
+        }
+        byte[] got = WorkflowState.readBytes(new File(tree, "init"));
+        return Arrays.equals(expectedInit, got);
+    }
+
+    // =========================================================================
+    // Test 22: 升级 / 更换 SU 模式（仅单刷 init_boot，同 Key 不清 data）
+    // =========================================================================
+    private static void testSuUpgradeAndSwitchEndToEnd(TestKey stockKey) throws Exception {
+        Env env = createEnv("_b", stockKey);
+        try {
+            // 1) green 状态下禁止使用 SU 模式
+            FlashEngine eng = env.newEngine();
+            assertFalse(eng.computeSuUiState().enabled[0], "SU mode must be disabled on green state");
+            assertFalse(eng.runSuStepPrepare(null), "SU-1 must refuse non-yellow device");
+
+            // 2) 先完成一次完整 6 步刷写进入 yellow 态
+            runSteps1To4(env, eng);
+            assertTrue(eng.runStepFlash(), "initial full flash");
+            env.ops.props.put("ro.boot.verifiedbootstate", "yellow");
+
+            // 3) 用错误私钥导入必须被拦截
+            TestKey wrongKey = TestKey.generate();
+            assertFalse(eng.runSuStepPrepare(wrongKey.pem), "SU-1 must reject key mismatched with live devinfo");
+
+            // 4) 使用匹配的已有私钥执行 SU-①
+            assertTrue(eng.runSuStepPrepare(null), "SU-1 must succeed on yellow device with matching key");
+            assertTrue(eng.computeSuUiState().done[0] && eng.computeSuUiState().enabled[1], "SU-2 unlocked");
+
+            // 5) 构造一个新的 SU 修补 init_boot 裸镜像（故意与原镜像不同内容）执行 SU-②
+            File newPatched = new File(env.tempDir, "new_ksu_next_patched.img");
+            byte[] rawBytes = new byte[1300 * 1024];
+            byte[] magic = "ANDROID!".getBytes(StandardCharsets.US_ASCII);
+            System.arraycopy(magic, 0, rawBytes, 0, magic.length);
+            for (int i = magic.length; i < rawBytes.length; i++) rawBytes[i] = (byte) ((i * 17 + 9) & 0xff);
+            WorkflowState.writeBytesAtomic(newPatched, rawBytes);
+
+            assertTrue(eng.runSuStepSignPatched(newPatched), "SU-2 sign new patched init_boot");
+            assertTrue(eng.computeSuUiState().done[1] && eng.computeSuUiState().enabled[2], "SU-3 unlocked");
+
+            // 6) 执行 SU-③：必须只写入 init_boot_b 一个分区，且通过真机 avbroot verify-device！
+            env.ops.flashOrderLog.clear();
+            env.acceptReboot = false;
+            assertTrue(eng.runSuStepFlashAndVerify(), "SU-3 flash only init_boot and verify-device");
+            assertEquals(Arrays.asList("/dev/block/by-name/init_boot_b"), env.ops.flashOrderLog,
+                    "SU mode must write ONLY init_boot_<slot>");
+            String pem = env.ops.readSharedText(env.sharedRoot + "/keys/avb_private.pem");
+            verifySlotWithAvbroot(env.ops, "_b", TestKey.fromPem(pem).pkmd());
+        } finally {
+            env.cleanup();
         }
     }
 
