@@ -25,6 +25,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -515,6 +516,13 @@ public class MainActivity extends Activity {
         }
         stepsHost.addView(suStepsBox);
 
+        LinearLayout creditsCard = buildCreditsFooterCard();
+        LinearLayout.LayoutParams creditsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        creditsLp.topMargin = dp(2);
+        creditsLp.bottomMargin = dp(6);
+        stepsHost.addView(creditsCard, creditsLp);
+
         stepsScroll.addView(stepsHost);
 
         LinearLayout.LayoutParams stepsLp = new LinearLayout.LayoutParams(
@@ -609,6 +617,29 @@ public class MainActivity extends Activity {
 
         topRow.addView(titleCol, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView creditsPill = new TextView(this);
+        creditsPill.setText("致谢");
+        creditsPill.setTextSize(11f);
+        creditsPill.setTypeface(Typeface.DEFAULT_BOLD);
+        creditsPill.setPadding(dp(9), dp(4), dp(9), dp(4));
+        creditsPill.setTextColor(C_ACCENT);
+        creditsPill.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x222563EB),
+                roundedRect(C_ACCENT_SOFT, dp(999), 0, 0),
+                null));
+        creditsPill.setClickable(true);
+        creditsPill.setFocusable(true);
+        creditsPill.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showCreditsDialog();
+            }
+        });
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cpLp.rightMargin = dp(6);
+        topRow.addView(creditsPill, cpLp);
 
         envBadgeView = new TextView(this);
         envBadgeView.setText("检测中");
@@ -1485,6 +1516,157 @@ public class MainActivity extends Activity {
         if (activeDialogGate == g) activeDialogGate = null;
         activeDialog = null;
         return g.accepted;
+    }
+
+    private LinearLayout buildCreditsFooterCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x182563EB),
+                roundedRect(C_CARD, dp(12), C_BORDER, dp(1)),
+                null));
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.setClickable(true);
+        card.setFocusable(true);
+
+        ImageView av1 = makeAvatarView("avatar_lengfzz", 28);
+        LinearLayout.LayoutParams av1Lp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        av1Lp.rightMargin = dp(4);
+        card.addView(av1, av1Lp);
+
+        ImageView av2 = makeAvatarView("avatar_hzzzzzzz1", 28);
+        LinearLayout.LayoutParams av2Lp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        av2Lp.rightMargin = dp(10);
+        card.addView(av2, av2Lp);
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView title = new TextView(this);
+        title.setText("特别鸣谢 · 酷安测试者");
+        title.setTextSize(12.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(C_TEXT_PRIMARY);
+        textCol.addView(title);
+
+        TextView names = new TextView(this);
+        names.setText("LengFZz · Hzzzzzzz1");
+        names.setTextSize(11f);
+        names.setTextColor(C_TEXT_SECONDARY);
+        names.setPadding(0, dp(1), 0, 0);
+        textCol.addView(names);
+
+        card.addView(textCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView arrow = new TextView(this);
+        arrow.setText("查看 >");
+        arrow.setTextSize(11f);
+        arrow.setTypeface(Typeface.DEFAULT_BOLD);
+        arrow.setTextColor(C_ACCENT);
+        card.addView(arrow);
+
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showCreditsDialog();
+            }
+        });
+        return card;
+    }
+
+    private ImageView makeAvatarView(String drawableName, int sizeDp) {
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        int resId = getResources().getIdentifier(drawableName, "drawable", getPackageName());
+        if (resId != 0) {
+            iv.setImageResource(resId);
+        }
+        return iv;
+    }
+
+    private void showCreditsDialog() {
+        if (isFinishing() || isDestroyed()) return;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(6));
+
+        TextView intro = new TextView(this);
+        intro.setText("感谢以下酷安机友协助真机实测与反馈：");
+        intro.setTextSize(12.5f);
+        intro.setTextColor(C_TEXT_SECONDARY);
+        intro.setPadding(0, 0, 0, dp(12));
+        box.addView(intro);
+
+        LinearLayout row1 = buildTesterRow("LengFZz", "酷安真机测试者", "avatar_lengfzz");
+        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r1Lp.bottomMargin = dp(10);
+        box.addView(row1, r1Lp);
+
+        LinearLayout row2 = buildTesterRow("Hzzzzzzz1", "酷安真机测试者", "avatar_hzzzzzzz1");
+        box.addView(row2, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        new AlertDialog.Builder(this)
+                .setTitle("特别鸣谢")
+                .setView(box)
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
+    private LinearLayout buildTesterRow(String name, String role, String drawableName) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(roundedRect(C_BG, dp(12), C_BORDER, dp(1)));
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        ImageView avatar = makeAvatarView(drawableName, 48);
+        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        avLp.rightMargin = dp(12);
+        row.addView(avatar, avLp);
+
+        LinearLayout infoCol = new LinearLayout(this);
+        infoCol.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout nameRow = new LinearLayout(this);
+        nameRow.setOrientation(LinearLayout.HORIZONTAL);
+        nameRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView nameTv = new TextView(this);
+        nameTv.setText(name);
+        nameTv.setTextSize(15f);
+        nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+        nameTv.setTextColor(C_TEXT_PRIMARY);
+        LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nLp.rightMargin = dp(8);
+        nameRow.addView(nameTv, nLp);
+
+        TextView coolapkBadge = new TextView(this);
+        coolapkBadge.setText("酷安");
+        coolapkBadge.setTextSize(10f);
+        coolapkBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        coolapkBadge.setTextColor(C_SUCCESS);
+        coolapkBadge.setBackground(roundedRect(C_SUCCESS_SOFT, dp(999), 0, 0));
+        coolapkBadge.setPadding(dp(7), dp(2), dp(7), dp(2));
+        nameRow.addView(coolapkBadge);
+
+        infoCol.addView(nameRow);
+
+        TextView roleTv = new TextView(this);
+        roleTv.setText(role);
+        roleTv.setTextSize(11.5f);
+        roleTv.setTextColor(C_TEXT_SECONDARY);
+        roleTv.setPadding(0, dp(3), 0, 0);
+        infoCol.addView(roleTv);
+
+        row.addView(infoCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
     }
 
     void showInfoDialog(final String title, final String message) {
