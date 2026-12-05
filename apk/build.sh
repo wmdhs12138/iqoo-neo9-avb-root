@@ -72,7 +72,7 @@ echo "== 1/6 aapt2 compile + link (versionCode=$VERSION_CODE versionName=$VERSIO
 RES_ARGS=()
 if [ -d "$ROOT/res" ]; then
   "$BT/aapt2" compile --dir "$ROOT/res" -o "$OUT/res.zip"
-  RES_ARGS=(-R "$OUT/res.zip")
+  RES_ARGS=("$OUT/res.zip")
 fi
 "$BT/aapt2" link \
   -o "$OUT/base.apk" \

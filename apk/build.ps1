@@ -37,7 +37,7 @@ $resArgs = @()
 if (Test-Path "$proj\res") {
     & "$bt\aapt2.exe" compile --dir "$proj\res" -o "$out\res.zip"
     if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
-    $resArgs = @('-R', "$out\res.zip")
+    $resArgs = @("$out\res.zip")
 }
 & "$bt\aapt2.exe" link -o "$out\base.apk" `
     --manifest "$proj\AndroidManifest.xml" `
