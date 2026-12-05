@@ -516,13 +516,6 @@ public class MainActivity extends Activity {
         }
         stepsHost.addView(suStepsBox);
 
-        LinearLayout creditsCard = buildCreditsFooterCard();
-        LinearLayout.LayoutParams creditsLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        creditsLp.topMargin = dp(2);
-        creditsLp.bottomMargin = dp(6);
-        stepsHost.addView(creditsCard, creditsLp);
-
         stepsScroll.addView(stepsHost);
 
         LinearLayout.LayoutParams stepsLp = new LinearLayout.LayoutParams(
@@ -1516,64 +1509,6 @@ public class MainActivity extends Activity {
         if (activeDialogGate == g) activeDialogGate = null;
         activeDialog = null;
         return g.accepted;
-    }
-
-    private LinearLayout buildCreditsFooterCard() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setBackground(new RippleDrawable(
-                ColorStateList.valueOf(0x182563EB),
-                roundedRect(C_CARD, dp(12), C_BORDER, dp(1)),
-                null));
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
-        card.setClickable(true);
-        card.setFocusable(true);
-
-        ImageView av1 = makeAvatarView("avatar_lengfzz", 28);
-        LinearLayout.LayoutParams av1Lp = new LinearLayout.LayoutParams(dp(28), dp(28));
-        av1Lp.rightMargin = dp(4);
-        card.addView(av1, av1Lp);
-
-        ImageView av2 = makeAvatarView("avatar_hzzzzzzz1", 28);
-        LinearLayout.LayoutParams av2Lp = new LinearLayout.LayoutParams(dp(28), dp(28));
-        av2Lp.rightMargin = dp(10);
-        card.addView(av2, av2Lp);
-
-        LinearLayout textCol = new LinearLayout(this);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-
-        TextView title = new TextView(this);
-        title.setText("特别鸣谢 · 酷安测试者");
-        title.setTextSize(12.5f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(C_TEXT_PRIMARY);
-        textCol.addView(title);
-
-        TextView names = new TextView(this);
-        names.setText("LengFZz · Hzzzzzzz1");
-        names.setTextSize(11f);
-        names.setTextColor(C_TEXT_SECONDARY);
-        names.setPadding(0, dp(1), 0, 0);
-        textCol.addView(names);
-
-        card.addView(textCol, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView arrow = new TextView(this);
-        arrow.setText("查看 >");
-        arrow.setTextSize(11f);
-        arrow.setTypeface(Typeface.DEFAULT_BOLD);
-        arrow.setTextColor(C_ACCENT);
-        card.addView(arrow);
-
-        card.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showCreditsDialog();
-            }
-        });
-        return card;
     }
 
     private ImageView makeAvatarView(String drawableName, int sizeDp) {
