@@ -68,7 +68,12 @@ fi
 chmod 755 "$OUT/native/lib/arm64-v8a/libavbroot.so"
 ls -lh "$OUT/native/lib/arm64-v8a/libavbroot.so"
 
-echo "== 1/6 aapt2 link (versionCode=$VERSION_CODE versionName=$VERSION_NAME) =="
+echo "== 1/6 aapt2 compile + link (versionCode=$VERSION_CODE versionName=$VERSION_NAME) =="
+RES_ARGS=()
+if [ -d "$ROOT/res" ]; then
+  "$BT/aapt2" compile --dir "$ROOT/res" -o "$OUT/res.zip"
+  RES_ARGS=(-R "$OUT/res.zip")
+fi
 "$BT/aapt2" link \
   -o "$OUT/base.apk" \
   --manifest "$ROOT/AndroidManifest.xml" \
@@ -76,7 +81,8 @@ echo "== 1/6 aapt2 link (versionCode=$VERSION_CODE versionName=$VERSION_NAME) ==
   --min-sdk-version 26 \
   --target-sdk-version 34 \
   --version-code "$VERSION_CODE" \
-  --version-name "$VERSION_NAME"
+  --version-name "$VERSION_NAME" \
+  "${RES_ARGS[@]}"
 
 echo "== 2/6 javac =="
 find src -name '*.java' -print0 | xargs -0 javac \

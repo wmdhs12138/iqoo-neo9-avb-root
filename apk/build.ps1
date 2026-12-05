@@ -32,11 +32,18 @@ Expand-Archive -Path $zipPath -DestinationPath $nativeDir -Force
 $avbBinPath = Join-Path $nativeDir 'avbroot'
 if (-not (Test-Path $avbBinPath)) { throw "avbroot binary not found in archive" }
 
-Write-Host "== 1/6 aapt2 link =="
+Write-Host "== 1/6 aapt2 compile + link =="
+$resArgs = @()
+if (Test-Path "$proj\res") {
+    & "$bt\aapt2.exe" compile --dir "$proj\res" -o "$out\res.zip"
+    if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
+    $resArgs = @('-R', "$out\res.zip")
+}
 & "$bt\aapt2.exe" link -o "$out\base.apk" `
     --manifest "$proj\AndroidManifest.xml" `
     -I $jar --min-sdk-version 26 --target-sdk-version 34 `
-    --version-code 1 --version-name "1.0"
+    --version-code 1 --version-name "1.0" `
+    @resArgs
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "== 2/6 javac =="
