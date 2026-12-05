@@ -1099,18 +1099,37 @@ public final class FlashEngine {
                 return false;
             }
             avb.unpackAppended(tmpInit, tmpToml, tmpRaw);
-            long contentSize = tmpRaw.length();
-            DeviceOps.OpResult cpOut = ops.copyPrivateToShared(tmpRaw, rawFile);
-            if (!cpOut.ok) {
-                ui.log("✗ 导出 init_boot_raw 失败: " + cpOut.message);
-                return false;
+            File rawToExport = tmpRaw;
+            File tmpClean = File.createTempFile("avb_init_clean_", ".img", cacheDir);
+            try {
+                AvbBackend.CleanInitBootResult cr = avb.stripSuFromInitBootRaw(tmpRaw, tmpClean);
+                if (!"ALREADY_CLEAN".equals(cr.status)) {
+                    ui.log("✓ 检测到当前 init_boot 已含旧 SU：" + cr.detail);
+                    ui.log("  已自动剥离旧 SU，将导出干净的 init_boot_raw.img 供重新修补");
+                    rawToExport = tmpClean;
+                }
+            } catch (AvbBackend.AvbBackendException stripErr) {
+                // 测试夹具非标准 boot v4 镜像或多重叠加修补时，保留原解包 raw 并在日志提示
+                if (stripErr.getMessage() != null && stripErr.getMessage().contains("多重叠加")) {
+                    ui.log("⚠ " + stripErr.getMessage());
+                }
             }
-            long got = ops.fileSize(rawFile);
-            if (got != contentSize) {
-                ui.log("✗ 导出大小不符: " + got + " != " + contentSize);
-                return false;
+            try {
+                long contentSize = rawToExport.length();
+                DeviceOps.OpResult cpOut = ops.copyPrivateToShared(rawToExport, rawFile);
+                if (!cpOut.ok) {
+                    ui.log("✗ 导出 init_boot_raw 失败: " + cpOut.message);
+                    return false;
+                }
+                long got = ops.fileSize(rawFile);
+                if (got != contentSize) {
+                    ui.log("✗ 导出大小不符: " + got + " != " + contentSize);
+                    return false;
+                }
+                ui.log("✓ 已由原版 avbroot 解包导出 " + rawFile + "  (" + contentSize + " B)");
+            } finally {
+                safeDelete(tmpClean);
             }
-            ui.log("✓ 已由原版 avbroot 解包导出 " + rawFile + "  (" + contentSize + " B)");
         } catch (Exception e) {
             ui.log("✗ 解包 init_boot 失败: " + e.getMessage());
             return false;
@@ -1289,7 +1308,19 @@ public final class FlashEngine {
         if (run == null) return false;
         try {
             if (rejectIfFlashIncomplete("③ 准备签名密钥")) return false;
-            return runStepPrepareKeyLocked(null);
+            return runStepPrepareKeyLocked(null, false);
+        } finally {
+            releaseOperation(run);
+        }
+    }
+
+    /** ③ 强制生成一把全新 RSA-2048 密钥（换 Key 场景）；若已有旧私钥会先自动归档到 keys_old_<时间>/ */
+    public boolean runStepGenerateNewKey() throws Exception {
+        ActiveRun run = tryAcquireOperation("③ 生成全新签名密钥");
+        if (run == null) return false;
+        try {
+            if (rejectIfFlashIncomplete("③ 生成全新签名密钥")) return false;
+            return runStepPrepareKeyLocked(null, true);
         } finally {
             releaseOperation(run);
         }
@@ -1301,13 +1332,13 @@ public final class FlashEngine {
         if (run == null) return false;
         try {
             if (rejectIfFlashIncomplete("③ 导入签名密钥")) return false;
-            return runStepPrepareKeyLocked(importedPemText);
+            return runStepPrepareKeyLocked(importedPemText, false);
         } finally {
             releaseOperation(run);
         }
     }
 
-    private boolean runStepPrepareKeyLocked(String importedPemText) throws Exception {
+    private boolean runStepPrepareKeyLocked(String importedPemText, boolean forceGenerateNew) throws Exception {
         clearAbort();
         if (!ops.isRoot()) {
             ui.log("✗ 没有 root 权限");
@@ -1331,14 +1362,27 @@ public final class FlashEngine {
         store.ensureDirs();
         store.clearMarkersFrom(3);
 
-        KeyMaterial key = (prevalidatedImport != null)
-                ? saveImportedKeyForStep3(prevalidatedImport)
-                : loadOrGenerateKeyForStep3();
+        KeyMaterial key;
+        if (prevalidatedImport != null) {
+            archiveExistingKeysIfDifferent(WorkflowState.sha256Hex(prevalidatedImport.pkmd));
+            key = saveImportedKeyForStep3(prevalidatedImport);
+        } else if (forceGenerateNew) {
+            archiveExistingKeysIfDifferent(null);
+            key = generateAndSaveNewKeyForStep3();
+        } else {
+            key = loadOrGenerateKeyForStep3();
+        }
         if (key == null) return false;
 
         byte[] pkmd = key.pkmd;
         String fpSha256 = WorkflowState.sha256Hex(pkmd);
         String fpShort = fpSha256.substring(0, 12);
+
+        // 比对本机当前状态（green 原厂 / yellow 同 Key / yellow 换新 Key）
+        String vbState = ops.getProp("ro.boot.verifiedbootstate");
+        String prevDevinfoFp = readLiveDevinfoKeyFpQuietly(bm.identity.slot);
+        boolean isYellow = "yellow".equalsIgnoreCase(vbState);
+        boolean keyChanged = !(isYellow && fpSha256.equals(prevDevinfoFp));
 
         Map<String, String> m = new LinkedHashMap<String, String>();
         m.put("schema_version", WorkflowState.SCHEMA_VERSION);
@@ -1346,13 +1390,81 @@ public final class FlashEngine {
         bm.identity.writeTo(m);
         m.put("fp_sha256", fpSha256);
         m.put("fp_short", fpShort);
+        m.put("prev_devinfo_fp", prevDevinfoFp == null ? "" : prevDevinfoFp);
+        m.put("key_changed", Boolean.toString(keyChanged));
         m.put("time", now());
         store.writeMarker("s3_ok", m);
 
-        remindBackupKeys(fpShort, fpSha256);
-        ui.log("✓ 密钥就绪并已通过签名/验签自检（指纹 " + fpShort + "）");
+        if (isYellow && !keyChanged) {
+            ui.log("✓ 检测到本机已是 yellow 自签名态，且本次沿用与 devinfo 相同的原私钥（指纹 " + fpShort + "）");
+            ui.log("  → 整链重刷后重启不会触发清 data。");
+        } else if (isYellow) {
+            String oldShort = (prevDevinfoFp != null && prevDevinfoFp.length() >= 12)
+                    ? prevDevinfoFp.substring(0, 12) : "未知";
+            ui.log("⚠ 检测到本机已是 yellow 自签名态，本次将把信任根从旧密钥(" + oldShort + ")更换为新密钥(" + fpShort + ")！");
+            ui.log("  → 整链重刷后重启必然进入恢复界面要求清 data（旧私钥已自动归档至 keys_old_*/）。");
+        }
+
+        remindBackupKeys(fpShort, fpSha256, isYellow && !keyChanged);
+        ui.log("✓ 密钥就绪并已通过原版 avbroot 编码校验（指纹 " + fpShort + "）");
         ui.log("⚠ 此时尚未生成刷写包；请先将私钥备份到手机之外，再执行「④ 签名备份镜像并生成刷写包」");
         return true;
+    }
+
+    /** 读取本机当前 devinfo 中的用户公钥 SHA-256；若尚未写入有效自定义公钥则返回 null */
+    private String readLiveDevinfoKeyFpQuietly(String slot) {
+        try {
+            String devNode = resolveDeviceNode("devinfo", slot);
+            long sz = ops.deviceSize(devNode);
+            if (sz < DevInfo.MIN_SIZE || sz > DevInfo.MAX_SIZE) return null;
+            byte[] liveDev = ops.readBlocks(devNode, 0, (int) (sz / 4096L));
+            byte[] pk = DevInfo.extractPublicKey(liveDev);
+            return WorkflowState.sha256Hex(pk);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /** 覆盖已有私钥前，自动将其归档到 /sdcard/AVBRoot/keys_old_<时间>/，避免丢掉旧信任根私钥 */
+    private void archiveExistingKeysIfDifferent(String incomingFpSha256) {
+        try {
+            String pemPath = keysDir + "/avb_private.pem";
+            String existingPem = ops.readSharedText(pemPath);
+            if (existingPem == null || existingPem.trim().isEmpty()) return;
+            if (incomingFpSha256 != null) {
+                try {
+                    String existingFp = WorkflowState.sha256Hex(encodePublicKeyViaAvbroot(existingPem));
+                    if (incomingFpSha256.equals(existingFp)) return;
+                } catch (Exception ignored) {
+                }
+            }
+            String archDir = sharedBase + "/keys_old_"
+                    + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            if (!ops.mkdirs(archDir)) return;
+            ops.copySharedFile(pemPath, archDir + "/avb_private.pem");
+            if (ops.fileSize(keysDir + "/avb_pkmd.bin") > 0) {
+                ops.copySharedFile(keysDir + "/avb_pkmd.bin", archDir + "/avb_pkmd.bin");
+            }
+            if (ops.fileSize(keysDir + "/key_info.txt") > 0) {
+                ops.copySharedFile(keysDir + "/key_info.txt", archDir + "/key_info.txt");
+            }
+            ui.log("✓ 已自动归档旧私钥到: " + archDir);
+        } catch (Exception e) {
+            ui.log("⚠ 归档旧私钥时出现非致命异常: " + e.getMessage());
+        }
+    }
+
+    private KeyMaterial generateAndSaveNewKeyForStep3() throws Exception {
+        ui.log("========== ③ 生成全新签名密钥（换 Key）==========");
+        if (!ops.mkdirs(keysDir)) {
+            ui.log("✗ 无法创建密钥目录: " + keysDir);
+            return null;
+        }
+        ui.log("正在显式生成全新 RSA-2048 密钥（几秒）…");
+        byte[] pkcs8 = AvbKey.generatePkcs8();
+        String pem = toPem(pkcs8);
+        byte[] pkmd = encodePublicKeyViaAvbroot(pem);
+        return saveImportedKeyForStep3(new KeyMaterial(pem, pkmd));
     }
 
     private KeyMaterial validateImportedKeyBeforeCommit(String importedPemText) {
@@ -1888,6 +2000,7 @@ public final class FlashEngine {
             s4.put("dir", exportDir);
             s4.put("backup_dir", bm.backupDir);
             s4.put("key_fp_sha256", manifest.keyFpSha256);
+            s4.put("key_changed", s3.getOrDefault("key_changed", "true"));
             s4.put("manifest_time", manifest.time);
             s4.put("manifest_sha256", manifest.digestSha256());
             s4.put("time", now());
@@ -2029,7 +2142,9 @@ public final class FlashEngine {
         }
 
         // 10 秒倒计时危险性确认（确认前取消属于普通取消）
-        String confirmMsg = buildFlashText(live, manifest, resumingSame ? existingJournal : null);
+        Map<String, String> s4KeyFlag = store.readMarker("s4_ok");
+        boolean willChangeKey = (s4KeyFlag == null) || !"false".equals(s4KeyFlag.get("key_changed"));
+        String confirmMsg = buildFlashText(live, manifest, resumingSame ? existingJournal : null, willChangeKey);
         if (!ui.confirmCountdown("⑤ 刷入并验证 · 危险性确认（槽位 " + live.slot + "）",
                 confirmMsg, "我已备份，开始刷入")) {
             ui.log("✗ 已取消，未写入任何分区");
@@ -2202,6 +2317,8 @@ public final class FlashEngine {
             s5.put("schema_version", WorkflowState.SCHEMA_VERSION);
             live.writeTo(s5);
             s5.put("key_fp_sha256", manifest.keyFpSha256);
+            Map<String, String> s4ForKey = store.readMarker("s4_ok");
+            s5.put("key_changed", s4ForKey != null ? s4ForKey.getOrDefault("key_changed", "true") : "true");
             s5.put("manifest_time", manifest.time);
             s5.put("manifest_sha256", manifest.digestSha256());
             if (recoveredLegacy) {
@@ -2247,15 +2364,24 @@ public final class FlashEngine {
             ui.log("  请重新执行「⑤ 刷入并验证」完成整套写入与校验后再重启。");
             return false;
         }
-        String msg = "✓ 8 个分区均已写入并完成 avbroot 真机校验。\n\n"
-                + "【首次换 Key 重启后的正常现象（不要慌）】\n"
-                + "1. 开机第一屏会出现黄色感叹号 / 黄字警告，说明 Bootloader 已接受你的自定义公钥；\n"
-                + "2. 手机大概会自动重启 2～3 次，然后进入「设备或系统受损」界面（有 修复 / 清除 / 关机 选项）；\n"
-                + "3. 请在该界面点击「清除」（清空 data），切勿点「修复」（修复会覆写回原厂分区）；\n"
-                + "4. 清除完成后手机会再重启一次（闪过黄字），随后即可正常进入系统。（以后同 Key 重刷不会再清 data）\n\n"
-                + "【为什么会这样（原理）】\n"
-                + "TEE / KeyMint 会把 /data 的加密密钥与 AVB 信任根公钥绑定。首次从原厂公钥换成你的自定义公钥后，KeyMint 检测到信任根变更而拒绝解密旧 /data，连续启动失败 2～3 次后自动进入恢复界面要求清 data；清空后系统会用新公钥重新生成并绑定密钥。\n\n"
-                + "⚠ 清 data 会删除手机内的 " + keysDir + " 与 " + signedDir + "，请确认私钥与刷写包已备份到手机之外！";
+        Map<String, String> s5Marker = store.readMarker("s5_ok");
+        boolean keyChanged = (s5Marker == null) || !"false".equals(s5Marker.get("key_changed"));
+        String msg;
+        if (!keyChanged) {
+            msg = "✓ 8 个分区均已写入并完成 avbroot 真机校验。\n\n"
+                    + "【同 Key 整链重刷提示】\n"
+                    + "本次使用的私钥与本机 devinfo 原先信任的公钥完全一致，未更换 AVB 信任根，重启后不会要求清 data，手机闪过黄字后将直接进入系统。";
+        } else {
+            msg = "✓ 8 个分区均已写入并完成 avbroot 真机校验。\n\n"
+                    + "【更换 AVB 信任根 Key 后重启的正常现象（不要慌）】\n"
+                    + "1. 开机第一屏会出现黄色感叹号 / 黄字警告，说明 Bootloader 已接受你的新自定义公钥；\n"
+                    + "2. 手机大概会自动重启 2～3 次，然后进入「设备或系统受损」界面（有 修复 / 清除 / 关机 选项）；\n"
+                    + "3. 请在该界面点击「清除」（清空 data），切勿点「修复」（修复会覆写回原厂分区）；\n"
+                    + "4. 清除完成后手机会再重启一次（闪过黄字），随后即可正常进入系统。（以后同 Key 重刷不会再清 data）\n\n"
+                    + "【为什么会这样（原理）】\n"
+                    + "TEE / KeyMint 会把 /data 的加密密钥与 AVB 信任根公钥绑定。每当 AVB 信任根公钥发生变化（原厂 → 自定义，或旧 Key → 新 Key），KeyMint 都会拒绝解密旧 /data，连续启动失败 2～3 次后自动进入恢复界面要求清 data；清空后系统会用新公钥重新生成并绑定密钥。\n\n"
+                    + "⚠ 清 data 会删除手机内的 " + keysDir + " 与 " + signedDir + "，请确认新私钥与刷写包已备份到手机之外！";
+        }
         if (!ui.confirmReboot("⑥ 确认重启 · 重要提示", msg)) {
             return false;
         }
@@ -2489,18 +2615,19 @@ public final class FlashEngine {
         }
     }
 
-    private void remindBackupKeys(String fpShort, String fpSha256) {
-        ui.showInfo("⚠ 签名密钥已就绪 · 请先备份私钥到手机之外",
-                "这是整套方案的信任根，务必现在就备份：\n\n"
+    private void remindBackupKeys(String fpShort, String fpSha256, boolean sameKeyYellow) {
+        String extra = sameKeyYellow
+                ? "✓ 本次沿用与当前 devinfo 相同的原私钥，整链重刷后重启不会清 data；仍建议确保机外保留私钥备份。\n"
+                : "⚠ 本次将更换 AVB 信任根公钥，刷入后重启必然要求清空 data，手机内的 keys 目录会被一起删除。\n";
+        ui.showInfo("⚠ 签名密钥已就绪 · 请确认私钥已机外备份",
+                "这是整套方案的信任根：\n\n"
                         + "   " + keysDir + "/avb_private.pem\n"
                         + "   指纹(短): " + fpShort + "\n"
                         + "   SHA-256: " + fpSha256 + "\n\n"
                         + "备份到手机之外：\n"
-                        + "   · 电脑 / 移动硬盘 / U 盘\n"
-                        + "   · 网盘（iCloud、OneDrive、百度网盘…）\n"
-                        + "   · 或另一台手机\n\n"
-                        + "刷入后重启会要求清空 data，手机内的 keys 目录会被一起删除。\n"
-                        + "下一步「④ 签名备份镜像并生成刷写包」将基于 ① 当前分区备份、② 私有补丁与本密钥生成完整刷写包。");
+                        + "   · 电脑 / 移动硬盘 / U 盘 / 网盘 / 另一台手机\n\n"
+                        + extra
+                        + "下一步「④ 签名备份镜像并生成刷写包」将基于 ① 备份、② 私有补丁与本密钥生成完整刷写包。");
     }
 
     private String buildKeyInfoText(String fpShort, String fpSha256) {
@@ -2532,7 +2659,8 @@ public final class FlashEngine {
 
     private String buildFlashText(WorkflowState.DeviceIdentity live,
                                   WorkflowState.SignedManifest manifest,
-                                  WorkflowState.FlashJournal resumeJournal) {
+                                  WorkflowState.FlashJournal resumeJournal,
+                                  boolean willChangeKey) {
         StringBuilder sb = new StringBuilder();
         sb.append("目标设备：").append(live.summary()).append('\n');
         sb.append("目标槽位：").append(live.slot).append("（7 个槽位分区先写，最后写 devinfo）\n");
@@ -2540,13 +2668,17 @@ public final class FlashEngine {
         if (resumeJournal != null) {
             sb.append("\n⚠ 本次为中断恢复刷写：\n").append(resumeJournal.summaryText()).append('\n');
         }
-        sb.append("\n⚠ 刷入并重启后，本机将使用这把 AVB 签名密钥。\n")
-                .append("  首次换 key 重启后必然进入 recovery 并要求清空 data。\n")
-                .append("  清 data 会删除手机内部存储，包括：\n")
-                .append("   ").append(keysDir).append('\n')
-                .append("   ").append(signedDir).append("\n\n")
-                .append("请确认已把私钥和完整刷写包备份复制到手机之外。\n")
-                .append("开始写入后若中断或失败，①~④ 与重启功能将被锁定，直到重新刷完并验证全部 8 个分区一致。");
+        if (willChangeKey) {
+            sb.append("\n⚠ 本次将更换 AVB 信任根公钥（原厂→新Key 或 旧Key→新Key）。\n")
+                    .append("  重启后必然出现黄字并进入恢复界面要求清空 data。\n")
+                    .append("  清 data 会删除手机内部存储，包括：\n")
+                    .append("   ").append(keysDir).append('\n')
+                    .append("   ").append(signedDir).append("\n\n")
+                    .append("请确认已把新私钥和完整刷写包备份复制到手机之外。\n");
+        } else {
+            sb.append("\n✓ 本次沿用与当前 devinfo 相同的原私钥整链重刷，重启后不会清 data。\n\n");
+        }
+        sb.append("开始写入后若中断或失败，①~④ 与重启功能将被锁定，直到重新刷完并验证全部 8 个分区一致。");
         return sb.toString();
     }
 

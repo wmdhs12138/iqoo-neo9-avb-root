@@ -276,6 +276,19 @@ public class MainActivity extends Activity {
             }, threadName).start();
         }
 
+        void launchGenerateNewKey() {
+            runWorker("avbflash-gen-new-key", new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        engine.runStepGenerateNewKey();
+                    } catch (Exception e) {
+                        log("✗ 异常：" + e);
+                    }
+                }
+            });
+        }
+
         void launchImportKey(final String pemText) {
             synchronized (lock) {
                 if (busy || engine.isOperationRunning()) {
@@ -845,22 +858,26 @@ public class MainActivity extends Activity {
 
     private void showPrepareKeyChooser() {
         if (isFinishing() || isDestroyed()) return;
+        final String[] items = {
+                "使用已有私钥（无则自动生成）",
+                "生成全新密钥（换 Key / 自动归档旧私钥）",
+                "从文件导入外部私钥（.pem / .key）"
+        };
         new AlertDialog.Builder(this)
                 .setTitle("③ 准备签名密钥")
-                .setMessage("可复用已有/自动生成新的 RSA-2048 密钥，或从手机文件管理器导入电脑备份的无密码 PKCS#8 PEM 私钥（如 avb_private.pem / avb.key）。")
-                .setPositiveButton("使用已有 / 生成新密钥", new DialogInterface.OnClickListener() {
+                .setItems(items, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        session.launch(Click.PREPARE_KEY);
-                    }
-                })
-                .setNeutralButton("从文件导入私钥", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                        intent.addCategory(Intent.CATEGORY_OPENABLE);
-                        intent.setType("*/*");
-                        startActivityForResult(intent, REQ_IMPORT_KEY);
+                        if (which == 0) {
+                            session.launch(Click.PREPARE_KEY);
+                        } else if (which == 1) {
+                            session.launchGenerateNewKey();
+                        } else if (which == 2) {
+                            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                            intent.addCategory(Intent.CATEGORY_OPENABLE);
+                            intent.setType("*/*");
+                            startActivityForResult(intent, REQ_IMPORT_KEY);
+                        }
                     }
                 })
                 .setNegativeButton("取消", null)

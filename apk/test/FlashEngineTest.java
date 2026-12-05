@@ -166,6 +166,8 @@ public final class FlashEngineTest {
                 () -> testStripSuFromInitBootRaw());
         runTest("22. 升级/更换 SU 模式：非 yellow / 错私钥拦截，匹配私钥仅单刷 init_boot 且全链通过",
                 () -> testSuUpgradeAndSwitchEndToEnd(stockKey));
+        runTest("23. 已自签名 yellow 整链重刷：同 Key 标 key_changed=false，换新 Key 自动归档旧私钥并整链切换",
+                () -> testYellowFullChainSameKeyAndKeyRotation(stockKey));
 
         System.out.println("\n==========================================");
         System.out.println("ALL " + passed + " REGRESSION TESTS PASSED ✔");
@@ -1476,6 +1478,64 @@ public final class FlashEngineTest {
         }
         byte[] got = WorkflowState.readBytes(new File(tree, "init"));
         return Arrays.equals(expectedInit, got);
+    }
+
+    // =========================================================================
+    // Test 23: 已运行自签名 yellow 系统的整链重刷（同 Key 不清 data vs 换新 Key 归档旧私钥并整链切换）
+    // =========================================================================
+    private static void testYellowFullChainSameKeyAndKeyRotation(TestKey stockKey) throws Exception {
+        Env env = createEnv("_a", stockKey);
+        try {
+            FlashEngine eng = env.newEngine();
+            // 首次从 green 刷成 yellow（Key A）
+            runSteps1To4(env, eng);
+            assertEquals("true", eng.privateStore().readMarker("s3_ok").get("key_changed"),
+                    "initial green -> yellow must mark key_changed=true");
+            assertTrue(eng.runStepFlash(), "initial flash to yellow");
+            env.ops.props.put("ro.boot.verifiedbootstate", "yellow");
+            String pemA = env.ops.readSharedText(env.sharedRoot + "/keys/avb_private.pem");
+            byte[] pkmdA = TestKey.fromPem(pemA).pkmd();
+            String fpA = WorkflowState.sha256Hex(pkmdA);
+
+            // 23a: 已在 yellow 态，沿用同一把私钥（Key A）整链重刷 → key_changed=false
+            assertTrue(eng.runStepBackup(), "re-run step 1 on yellow");
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng.runStepCheckPatch(), "re-run step 2 on yellow");
+            assertTrue(eng.runStepPrepareKey(), "re-run step 3 with same key A");
+            assertEquals("false", eng.privateStore().readMarker("s3_ok").get("key_changed"),
+                    "same-key yellow full reflash must mark key_changed=false");
+            assertTrue(eng.runStepBuildSignedPackage(), "step 4 same-key yellow");
+            assertEquals("false", eng.privateStore().readMarker("s4_ok").get("key_changed"),
+                    "s4_ok must preserve key_changed=false");
+            assertTrue(eng.runStepFlash(), "step 5 same-key yellow");
+            assertEquals("false", eng.privateStore().readMarker("s5_ok").get("key_changed"),
+                    "s5_ok must preserve key_changed=false");
+            verifySlotWithAvbroot(env.ops, "_a", pkmdA);
+
+            // 23b: 已在 yellow 态，选择「生成全新密钥（换 Key）」→ 旧私钥归档、key_changed=true、整链切到 Key B
+            assertTrue(eng.runStepGenerateNewKey(), "step 3 force generate brand-new key B");
+            Map<String, String> s3New = eng.privateStore().readMarker("s3_ok");
+            assertEquals("true", s3New.get("key_changed"), "rotating to new key B must mark key_changed=true");
+            assertEquals(fpA, s3New.get("prev_devinfo_fp"), "s3_ok must record previous devinfo key fp");
+            String pemB = env.ops.readSharedText(env.sharedRoot + "/keys/avb_private.pem");
+            assertFalse(pemA.equals(pemB), "new key B PEM must differ from old key A");
+            byte[] pkmdB = TestKey.fromPem(pemB).pkmd();
+
+            // 确认旧私钥已被自动归档到 keys_old_* 目录
+            File[] archivedDirs = new File(env.sharedRoot).listFiles(
+                    (d, name) -> name.startsWith("keys_old_"));
+            assertTrue(archivedDirs != null && archivedDirs.length >= 1, "old key A must be archived to keys_old_*");
+            assertEquals(pemA, env.ops.readSharedText(new File(archivedDirs[0], "avb_private.pem").getAbsolutePath()),
+                    "archived old PEM must match key A exactly");
+
+            assertTrue(eng.runStepBuildSignedPackage(), "step 4 with rotated key B");
+            assertTrue(eng.runStepFlash(), "step 5 with rotated key B");
+            verifySlotWithAvbroot(env.ops, "_a", pkmdB);
+            byte[] liveDevinfo = env.ops.blockDevices.get("/dev/block/by-name/devinfo");
+            assertEquals(null, DevInfo.verify(liveDevinfo, pkmdB), "devinfo must now hold new key B (LE)");
+        } finally {
+            env.cleanup();
+        }
     }
 
     // =========================================================================
