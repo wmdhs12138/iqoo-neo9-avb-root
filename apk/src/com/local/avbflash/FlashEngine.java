@@ -598,11 +598,12 @@ public final class FlashEngine {
                 ui.log("✗ 导入的私钥与本机 devinfo 根公钥不匹配（已中止，未做任何改动）！");
                 ui.log("  导入私钥指纹: " + WorkflowState.sha256Hex(matchedKey.pkmd).substring(0, 12));
                 ui.log("  本机 devinfo: " + liveFp.substring(0, 12));
+                ui.log("  · 请导入与本机 devinfo 配套的原私钥；若原私钥已丢失，请切回「首次完整刷写（6步）」整链重刷（会清 data）。");
                 return false;
             }
             if (saveImportedKeyForStep3(matchedKey) == null) return false;
         } else {
-            matchedKey = loadAndVerifyExistingKey(liveFp, "本机 devinfo 根公钥");
+            matchedKey = loadAndVerifyExistingKey(liveFp, "本机 devinfo 根公钥", true);
             if (matchedKey == null) return false;
         }
 
@@ -730,7 +731,7 @@ public final class FlashEngine {
             ui.log("✗ 实时 devinfo 根公钥与 ① 记录不一致，请重跑 ①");
             return false;
         }
-        KeyMaterial key = loadAndVerifyExistingKey(expectedFp, "本机 devinfo 根公钥");
+        KeyMaterial key = loadAndVerifyExistingKey(expectedFp, "本机 devinfo 根公钥", true);
         if (key == null) return false;
 
         store.clearSuMarkersFrom(2);
@@ -1480,13 +1481,26 @@ public final class FlashEngine {
      * 必须存在有效 PEM，经原版 avbroot 编码出的公钥 SHA-256 必须等于预期指纹。
      */
     private KeyMaterial loadAndVerifyExistingKey(String expectedFpSha256, String expectedFpLabel) throws Exception {
+        return loadAndVerifyExistingKey(expectedFpSha256, expectedFpLabel, false);
+    }
+
+    private KeyMaterial loadAndVerifyExistingKey(String expectedFpSha256, String expectedFpLabel,
+                                                 boolean forSuSingleFlash) throws Exception {
         ui.log("========== 核对已有私钥 ==========");
         String pemPath = keysDir + "/avb_private.pem";
         String pem = ops.readSharedText(pemPath);
         if (pem == null || !pem.contains("PRIVATE KEY")) {
             ui.log("✗ 缺少私钥文件: " + pemPath);
-            ui.log("  为防止生成不配套的新密钥，④/⑤ 不允许自动生成密钥。");
-            ui.log("  请放回原私钥，或重新执行「③ 准备签名密钥」。");
+            if (forSuSingleFlash) {
+                String shortFp = (expectedFpSha256 != null && expectedFpSha256.length() >= 12)
+                        ? expectedFpSha256.substring(0, 12) : String.valueOf(expectedFpSha256);
+                ui.log("  「升级 / 更换 SU」仅单刷 init_boot，必须使用与本机 devinfo（指纹 " + shortFp + "）配套的原私钥，不能生成新密钥。");
+                ui.log("  · 若机外有备份：请重新点 SU-① 选择「从文件导入私钥」，或放回该路径后重试；");
+                ui.log("  · 若原私钥已丢失：请切回「首次完整刷写（6步）」使用新密钥整链重刷（会清 data）。");
+            } else {
+                ui.log("  为防止生成不配套的新密钥，④/⑤ 不允许自动生成密钥。");
+                ui.log("  请放回原私钥，或重新执行「③ 准备签名密钥」。");
+            }
             return null;
         }
         byte[] pkmd;
@@ -1502,6 +1516,9 @@ public final class FlashEngine {
             ui.log("✗ 私钥与" + expectedFpLabel + "记录的公钥指纹不配套！");
             ui.log("  当前私钥推导公钥 SHA-256: " + actualFp);
             ui.log("  预期记录公钥 SHA-256:     " + expectedFpSha256);
+            if (forSuSingleFlash) {
+                ui.log("  · 请导入与本机 devinfo 配套的原私钥；若原私钥已丢失，请切回「首次完整刷写（6步）」整链重刷（会清 data）。");
+            }
             return null;
         }
         ui.log("✓ 私钥推导公钥与" + expectedFpLabel + "一致（指纹 " + actualFp.substring(0, 12) + "）");
