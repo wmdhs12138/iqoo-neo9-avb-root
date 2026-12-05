@@ -126,6 +126,9 @@ public interface DeviceOps {
     /** 在共享存储之间复制文件 */
     OpResult copySharedFile(String srcPath, String dstPath);
 
+    /** 删除共享存储中的单个文件（不存在亦视为成功） */
+    OpResult deleteSharedFile(String path);
+
     /** 从共享存储复制到应用私有文件（并保证应用进程可读） */
     OpResult copySharedToPrivate(String srcPath, File dstPrivateFile);
 

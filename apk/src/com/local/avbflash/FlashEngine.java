@@ -1127,6 +1127,14 @@ public final class FlashEngine {
                     return false;
                 }
                 ui.log("✓ 已由原版 avbroot 解包导出 " + rawFile + "  (" + contentSize + " B)");
+                if (ops.fileSize(patchFile) > 0) {
+                    DeviceOps.OpResult rmRes = ops.deleteSharedFile(patchFile);
+                    if (rmRes.ok) {
+                        ui.log("✓ 已自动清理上一轮残留补丁: " + patchFile);
+                    } else {
+                        ui.log("⚠ 清理旧补丁失败（请手动覆盖）: " + rmRes.message);
+                    }
+                }
             } finally {
                 safeDelete(tmpClean);
             }
@@ -1205,48 +1213,12 @@ public final class FlashEngine {
 
         long len = ops.fileSize(patchFile);
         if (len <= 0) {
-            long rawTime = ops.fileTime(rawFile);
-            List<String> names = ops.listDownloadFiles();
-            String pick = null;
-            for (int i = 0; i < names.size(); i++) {
-                String n = names.get(i);
-                if (!DeviceOps.isSafeDownloadFilename(n)) {
-                    ui.log("  跳过不安全文件名: " + n);
-                    continue;
-                }
-                String low = n.toLowerCase(Locale.US);
-                if (!low.endsWith(".img") || !low.contains("patched")) continue;
-                String candidate = downloadDir + "/" + n;
-                long t = ops.fileTime(candidate);
-                if (t > 0 && t < rawTime) {
-                    ui.log("  跳过（比 raw 旧，可能是上次的）: " + n);
-                    continue;
-                }
-                pick = n;
-                break;
-            }
-            if (pick == null) {
-                ui.log("✗ 指定位置和「下载」目录里都没有可用的补丁文件");
-                ui.log("  请将修补后的 img 放到：" + patchFile);
-                return false;
-            }
-            String from = downloadDir + "/" + pick;
-            ui.log("在「下载」找到: " + pick);
-            DeviceOps.OpResult cr = ops.copySharedFile(from, patchFile);
-            if (!cr.ok) {
-                ui.log("✗ 复制到指定位置失败: " + cr.message);
-                return false;
-            }
-            long copied = ops.fileSize(patchFile);
-            if (copied <= 0) {
-                ui.log("✗ 复制后文件为空");
-                return false;
-            }
-            ui.log("✓ 已复制到指定位置: " + patchFile + "  (" + copied + " B)");
-            len = copied;
-        } else {
-            ui.log("✓ 使用指定位置的文件: " + patchFile + "  (" + len + " B)");
+            ui.log("✗ 未在专属工作目录找到补丁文件: " + patchFile);
+            ui.log("  为避免误读外部旧文件，② 严格仅从上述路径读取。");
+            ui.log("  请将 KernelSU 修补后的镜像移动并重命名为: " + patchFile);
+            return false;
         }
+        ui.log("✓ 使用专属工作目录补丁文件: " + patchFile + "  (" + len + " B)");
 
         store.ensureDirs();
         File privPatch = store.privatePatchedInitBootFile();

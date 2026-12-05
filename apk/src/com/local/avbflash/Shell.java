@@ -69,6 +69,8 @@ public final class Shell implements DeviceOps {
             "IFS= read -r p && test -f \"$p\" && exec cat -- \"$p\" 2>/dev/null";
     private static final String CMD_LS_DOWNLOAD =
             "ls -1t /sdcard/Download 2>/dev/null";
+    private static final String CMD_RM_FILE =
+            "IFS= read -r p && exec rm -f -- \"$p\" 2>&1";
     private static final String CMD_COPY_FILE =
             "IFS= read -r s && IFS= read -r d && exec cp -f -- \"$s\" \"$d\" 2>&1";
     private static final String CMD_COPY_INTO_EXISTING =
@@ -416,6 +418,13 @@ public final class Shell implements DeviceOps {
         DeviceOps.requireSafeAbsolutePath(srcPath);
         DeviceOps.requireSafeAbsolutePath(dstPath);
         R r = execFixed(CMD_COPY_FILE, srcPath, dstPath);
+        return r.ok() ? OpResult.success() : OpResult.failure(r.text());
+    }
+
+    @Override
+    public OpResult deleteSharedFile(String path) {
+        DeviceOps.requireSafeAbsolutePath(path);
+        R r = execFixed(CMD_RM_FILE, path);
         return r.ok() ? OpResult.success() : OpResult.failure(r.text());
     }
 

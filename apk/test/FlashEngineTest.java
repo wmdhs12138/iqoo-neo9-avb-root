@@ -313,10 +313,20 @@ public final class FlashEngineTest {
 
             FlashEngine eng = env.newEngine();
             assertTrue(eng.runStepBackup(), "step 1");
+            // 严格隔离：Download 目录下的任何文件（包括正常命名与恶意命名）一律不读取
             env.producePatchedInitBoot(env.downloadRoot + "/evil'; touch /tmp/pwn; patched.img");
-            assertFalse(eng.runStepCheckPatch(), "malicious download filename alone must not be picked");
             env.producePatchedInitBoot(env.downloadRoot + "/kernelsu_patched_good.img");
-            assertTrue(eng.runStepCheckPatch(), "safe download filename should be picked");
+            assertFalse(eng.runStepCheckPatch(), "step 2 must strictly ignore Download directory");
+
+            // 仅接受专属工作目录 work/init_boot_patched.img
+            env.producePatchedInitBoot(env.sharedRoot + "/work/init_boot_patched.img");
+            assertTrue(eng.runStepCheckPatch(), "step 2 must accept work/init_boot_patched.img");
+
+            // 重跑 ① 必须自动清理旧的 work/init_boot_patched.img，避免下一轮误用旧补丁
+            assertTrue(eng.runStepBackup(), "re-run step 1");
+            assertFalse(new File(env.sharedRoot + "/work/init_boot_patched.img").exists(),
+                    "re-running step 1 must delete stale work/init_boot_patched.img");
+            assertFalse(eng.runStepCheckPatch(), "step 2 must fail until fresh patch is placed");
 
             expectThrows(() -> DeviceOps.requireValidBlockDevice("/dev/block/by-name/userdata"), "non-whitelist dev");
             expectThrows(() -> DeviceOps.requireValidBlockDevice("/dev/block/by-name/boot_a;id"), "injection dev");
@@ -2260,6 +2270,16 @@ public final class FlashEngineTest {
                 if (f.isFile()) names.add(f.getName());
             }
             return names;
+        }
+
+        @Override
+        public OpResult deleteSharedFile(String path) {
+            DeviceOps.requireSafeAbsolutePath(path);
+            File f = new File(path);
+            if (f.exists() && !f.delete()) {
+                return OpResult.failure("delete failed: " + path);
+            }
+            return OpResult.success();
         }
 
         @Override
