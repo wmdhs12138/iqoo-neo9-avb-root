@@ -1380,7 +1380,7 @@ public final class FlashEngine {
 
         // 比对本机当前状态（green 原厂 / yellow 同 Key / yellow 换新 Key）
         String vbState = ops.getProp("ro.boot.verifiedbootstate");
-        String prevDevinfoFp = readLiveDevinfoKeyFpQuietly(bm.identity.slot);
+        String prevDevinfoFp = readBackedUpDevinfoKeyFpQuietly(bm);
         boolean isYellow = "yellow".equalsIgnoreCase(vbState);
         boolean keyChanged = !(isYellow && fpSha256.equals(prevDevinfoFp));
 
@@ -1411,17 +1411,22 @@ public final class FlashEngine {
         return true;
     }
 
-    /** 读取本机当前 devinfo 中的用户公钥 SHA-256；若尚未写入有效自定义公钥则返回 null */
-    private String readLiveDevinfoKeyFpQuietly(String slot) {
+    /** 从 ① 备份的 devinfo.img 中读取当前设备已写入的用户公钥 SHA-256（不读块分区）；若无有效公钥则返回 null */
+    private String readBackedUpDevinfoKeyFpQuietly(WorkflowState.BackupManifest bm) {
+        File tmp = null;
         try {
-            String devNode = resolveDeviceNode("devinfo", slot);
-            long sz = ops.deviceSize(devNode);
-            if (sz < DevInfo.MIN_SIZE || sz > DevInfo.MAX_SIZE) return null;
-            byte[] liveDev = ops.readBlocks(devNode, 0, (int) (sz / 4096L));
-            byte[] pk = DevInfo.extractPublicKey(liveDev);
+            if (bm == null || bm.backupDir == null) return null;
+            if (!cacheDir.exists()) cacheDir.mkdirs();
+            tmp = File.createTempFile("avb_s3_devinfo_", ".img", cacheDir);
+            DeviceOps.OpResult cp = ops.copySharedToPrivate(bm.backupDir + "/devinfo.img", tmp);
+            if (!cp.ok || !tmp.isFile()) return null;
+            byte[] dev = WorkflowState.readBytes(tmp);
+            byte[] pk = DevInfo.extractPublicKey(dev);
             return WorkflowState.sha256Hex(pk);
         } catch (Exception ignored) {
             return null;
+        } finally {
+            safeDelete(tmp);
         }
     }
 
